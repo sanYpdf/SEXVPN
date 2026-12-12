@@ -14,6 +14,7 @@ class Settings(BaseSettings):
     panel_inbound_id: int = 0
     panel_inbound_ids: str = ""
     support_username: str = ""
+    payment_url_template: str = ""
 
     @property
     def selected_panel_inbound_ids(self) -> list[int]:

@@ -69,6 +69,13 @@ class Database:
                     expires_at TEXT NOT NULL,
                     status TEXT NOT NULL DEFAULT 'pending'
                 );
+                CREATE TABLE IF NOT EXISTS topups (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    telegram_id INTEGER NOT NULL REFERENCES users(telegram_id),
+                    amount INTEGER NOT NULL CHECK(amount > 0),
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    created_at TEXT NOT NULL
+                );
             """)
             columns = {row[1] for row in await (await db.execute("PRAGMA table_info(referrals)")).fetchall()}
             if "rewarded_at" not in columns:
@@ -140,6 +147,13 @@ class Database:
                              (telegram_id, amount, reason, now_iso()))
             await db.commit()
             return balance
+
+    async def create_topup(self, telegram_id: int, amount: int) -> int:
+        async with self.connect() as db:
+            cur = await db.execute("INSERT INTO topups(telegram_id,amount,created_at) VALUES(?,?,?)",
+                                   (telegram_id, amount, now_iso()))
+            await db.commit()
+            return cur.lastrowid
 
     async def add_trial_subscription(self, telegram_id: int, code: str, days: int,
                                      panel_client_id: str, connection_uri: str,

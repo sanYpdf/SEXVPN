@@ -6,7 +6,6 @@ from .config import settings
 def bottom_menu():
     return ReplyKeyboardMarkup(
         keyboard=[
-            [KeyboardButton(text="👤 Профиль"), KeyboardButton(text="💰 Баланс")],
             [KeyboardButton(text="⚡ Подключить"), KeyboardButton(text="👤 Подписка")],
             [KeyboardButton(text="🎁 Пригласить"), KeyboardButton(text="📦 Тарифы")],
             [KeyboardButton(text="📲 Инструкция"), KeyboardButton(text="🆘 Помощь")],
@@ -59,3 +58,18 @@ def plans_menu(plans, balance: int):
     rows.append([InlineKeyboardButton(text=f"💰 Баланс: {balance} {settings.currency}", callback_data="profile")])
     rows.append([InlineKeyboardButton(text="⬅️ В главное меню", callback_data="home")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def topup_menu():
+    rows = [[InlineKeyboardButton(text=f"Пополнить на {amount} {settings.currency}",
+                                  callback_data=f"topup:{amount}")] for amount in (100, 300, 500, 1000)]
+    rows.append([InlineKeyboardButton(text="⬅️ В профиль", callback_data="profile")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def profile_menu():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="➕ Пополнить баланс", callback_data="topup")],
+        [InlineKeyboardButton(text="📦 Выбрать тариф", callback_data="plans")],
+        [InlineKeyboardButton(text="⬅️ В главное меню", callback_data="home")],
+    ])

@@ -7,11 +7,11 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import httpx
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandStart
-from aiogram.types import BotCommand, BotCommandScopeChat, CallbackQuery, Message
+from aiogram.types import BotCommand, BotCommandScopeChat, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, Message
 
 from .config import settings
 from .db import Database
-from .keyboards import back_menu, bottom_menu, home_actions, subscription_menu, support_menu
+from .keyboards import back_menu, bottom_menu, home_actions, subscription_menu, support_menu, plans_menu, topup_menu, profile_menu
 from .panel import PanelError, PanelNotConfigured, PanelRecordNotFound, provider
 from .plans import PLANS, get_plan
 
@@ -121,29 +121,6 @@ async def menu_subscription(message: Message):
         status = "✅ Активна" if active else "⌛ Истекла"
         text = f"👤 Моя подписка\n\n{status}\nДействует до: {format_expiry(sub['expires_at'])}"
     await message.answer(text, reply_markup=bottom_menu())
-
-
-@dp.message(F.text == "👤 Профиль")
-async def menu_profile(message: Message):
-    user = await db.get_user(message.from_user.id)
-    sub = await db.latest_subscription(message.from_user.id)
-    status = (f"✅ Активна до {format_expiry(sub['expires_at'])}"
-              if subscription_active(sub) else "Нет активной подписки")
-    await message.answer(
-        f"👤 Профиль\n\nИмя: {html.escape(message.from_user.full_name or '')}\n"
-        f"Telegram ID: <code>{message.from_user.id}</code>\n"
-        f"Баланс: <b>{user['balance'] if user else 0} {settings.currency}</b>\n"
-        f"Подписка: {status}\n\nПополнение баланса пока недоступно.",
-        parse_mode="HTML", reply_markup=bottom_menu())
-
-
-@dp.message(F.text == "💰 Баланс")
-async def menu_balance(message: Message):
-    user = await db.get_user(message.from_user.id)
-    await message.answer(
-        f"💰 Баланс: {user['balance'] if user else 0} {settings.currency}\n"
-        "Пополнение пока недоступно. Бонусы за приглашения можно потратить на тарифы.",
-        reply_markup=bottom_menu())
 
 
 @dp.message(F.text == "📦 Тарифы")
@@ -347,8 +324,8 @@ async def profile(callback: CallbackQuery):
     text = (f"👤 Профиль\n\nИмя: {html.escape(callback.from_user.full_name or '')}\n"
             f"Telegram ID: <code>{callback.from_user.id}</code>\n"
             f"Баланс: <b>{user['balance'] if user else 0} {settings.currency}</b>\n"
-            f"Подписка: {status}\n\nПополнение баланса пока недоступно.")
-    await callback.message.edit_text(text, parse_mode="HTML", reply_markup=back_menu())
+            f"Подписка: {status}")
+    await callback.message.edit_text(text, parse_mode="HTML", reply_markup=profile_menu())
     await callback.answer()
 
 
@@ -371,7 +348,37 @@ async def referral(callback: CallbackQuery):
 
 @dp.callback_query(F.data == "topup")
 async def topup(callback: CallbackQuery):
-    await callback.message.edit_text("💳 Пополнение баланса пока недоступно.", reply_markup=back_menu())
+    await callback.message.edit_text(
+        "💳 Пополнение баланса\n\nВыбери сумму. После настройки платёжного шлюза ссылка появится автоматически.",
+        reply_markup=topup_menu())
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("topup:"))
+async def create_topup(callback: CallbackQuery):
+    try:
+        amount = int(callback.data.split(":", 1)[1])
+    except (ValueError, IndexError):
+        return await callback.answer("Сумма пополнения некорректна", show_alert=True)
+    if amount not in {100, 300, 500, 1000}:
+        return await callback.answer("Сумма пополнения недоступна", show_alert=True)
+    order_id = await db.create_topup(callback.from_user.id, amount)
+    template = settings.payment_url_template.strip()
+    if not template:
+        await callback.message.edit_text(
+            f"✅ Заявка на пополнение #{order_id} создана: {amount} {settings.currency}.\n\n"
+            "Платёжная ссылка ещё не настроена. Добавь её шаблон в PAYMENT_URL_TEMPLATE в .env; "
+            "заявка сохранена и баланс пока не изменён.", reply_markup=profile_menu())
+    else:
+        url = template.format(amount=amount, order_id=order_id, user_id=callback.from_user.id,
+                              currency=settings.currency)
+        await callback.message.edit_text(
+            f"💳 Пополнение на {amount} {settings.currency}\n\n"
+            "Перейди по ссылке для оплаты. Баланс зачисляется только после подтверждения платежа.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="Перейти к оплате", url=url)],
+                [InlineKeyboardButton(text="⬅️ В профиль", callback_data="profile")],
+            ]))
     await callback.answer()
 
 
@@ -397,7 +404,7 @@ async def buy(callback: CallbackQuery):
     try:
         await db.change_balance(callback.from_user.id, -plan.price, f"purchase:{plan.code}")
     except ValueError:
-        await callback.answer("Недостаточно средств. Реферальные бонусы и начисления появятся на балансе.", show_alert=True)
+        await callback.answer("Недостаточно средств. Пополни баланс или пригласи друга.", show_alert=True)
         return
     try:
         starts_at, expires_at = await db.next_subscription_period(callback.from_user.id, plan.days)
