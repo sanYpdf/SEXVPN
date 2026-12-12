@@ -105,6 +105,42 @@ class Database:
             row = await (await db.execute("SELECT COUNT(*) n FROM referrals WHERE referrer_id=?", (telegram_id,))).fetchone()
             return row["n"]
 
+    async def reward_referral(self, referred_id: int, amount: int) -> bool:
+        """Credit the inviter once when a referred user first starts the bot."""
+        async with self.connect() as db:
+            await db.execute("PRAGMA foreign_keys = ON")
+            await db.execute("BEGIN IMMEDIATE")
+            row = await (await db.execute(
+                "SELECT referrer_id FROM referrals WHERE referred_id=? AND rewarded_at IS NULL",
+                (referred_id,))).fetchone()
+            if not row:
+                await db.rollback()
+                return False
+            referrer_id = row["referrer_id"]
+            await db.execute("UPDATE users SET balance=balance+? WHERE telegram_id=?", (amount, referrer_id))
+            await db.execute("INSERT INTO ledger(telegram_id,amount,reason,created_at) VALUES(?,?,?,?)",
+                             (referrer_id, amount, f"referral:{referred_id}", now_iso()))
+            await db.execute("UPDATE referrals SET rewarded_at=? WHERE referred_id=? AND rewarded_at IS NULL",
+                             (now_iso(), referred_id))
+            await db.commit()
+            return True
+
+    async def change_balance(self, telegram_id: int, amount: int, reason: str) -> int:
+        """Atomically apply a signed balance change, refusing a negative balance."""
+        async with self.connect() as db:
+            await db.execute("PRAGMA foreign_keys = ON")
+            await db.execute("BEGIN IMMEDIATE")
+            row = await (await db.execute("SELECT balance FROM users WHERE telegram_id=?", (telegram_id,))).fetchone()
+            if not row or row["balance"] + amount < 0:
+                await db.rollback()
+                raise ValueError("Недостаточно средств")
+            balance = row["balance"] + amount
+            await db.execute("UPDATE users SET balance=? WHERE telegram_id=?", (balance, telegram_id))
+            await db.execute("INSERT INTO ledger(telegram_id,amount,reason,created_at) VALUES(?,?,?,?)",
+                             (telegram_id, amount, reason, now_iso()))
+            await db.commit()
+            return balance
+
     async def add_trial_subscription(self, telegram_id: int, code: str, days: int,
                                      panel_client_id: str, connection_uri: str,
                                      grant_start: datetime | None = None) -> datetime:

@@ -39,7 +39,7 @@ def home_text(first_name: str = "") -> str:
         f"{greeting}<b>⚡️ SEXVPN</b>\n"
         "Быстрый доступ к VPN — в одном месте.\n\n"
         "🎁 <b>Новым пользователям — 3 дня в подарок</b>\n"
-        "💌 Приглашай друзей и получай по 30 дней за каждого.\n\n"
+        "💌 Приглашай друзей и получай бонус на баланс за каждого.\n\n"
         "Выбери нужный раздел кнопками ниже."
     )
 
@@ -68,39 +68,15 @@ async def start(message: Message):
             logging.exception("Could not provision initial trial for %s", message.from_user.id)
             trial_message = "\n\n🎁 Три бесплатных дня уже ждут тебя. Для их активации администратору нужно настроить VPN-сервер."
 
-    referral = await db.pending_referral(message.from_user.id)
-    if referral:
-        await db.queue_referral_reward(message.from_user.id)
-
-    if await db.referral_reward_pending(message.from_user.id):
-            referrer_id = await db.referral_reward_referrer(message.from_user.id)
-            if not referrer_id:
-                return await message.answer(home_text(message.from_user.first_name or ""),
-                                            parse_mode="HTML", reply_markup=home_actions())
+    if await db.reward_referral(message.from_user.id, 300):
+        referrer_id = await db.referral_reward_referrer(message.from_user.id)
+        if referrer_id:
             try:
-                ref_user = await db.get_user(referrer_id)
-                if ref_user:
-                    prev = await db.latest_subscription(referrer_id)
-                    if prev and prev["panel_client_id"] and prev["connection_uri"]:
-                        try:
-                            client_id = await provider.set_expiry(prev["panel_client_id"], prev["connection_uri"],
-                                                                  max(datetime.now(timezone.utc), datetime.fromisoformat(prev["expires_at"])) + timedelta(days=30))
-                            ref_credentials = {"client_id": client_id, "subscription_url": prev["connection_uri"]}
-                        except PanelRecordNotFound:
-                            ref_credentials = await provider.provision(referrer_id, datetime.now(timezone.utc) + timedelta(days=30))
-                    else:
-                        ref_credentials = await provider.provision(referrer_id, datetime.now(timezone.utc) + timedelta(days=30))
-                    expiry = await db.add_trial_subscription(referrer_id, "referral-30d", 30,
-                                                              ref_credentials["client_id"], ref_credentials["subscription_url"])
-                    if await db.complete_referral_reward(message.from_user.id, expiry):
-                        await message.bot.send_message(referrer_id,
-                            f"🎉 Друг присоединился по твоей ссылке! Начислено 30 дней VPN.\nПодписка действует до {format_expiry(expiry.isoformat())}.",
-                            reply_markup=bottom_menu())
-                if await db.referral_reward_pending(message.from_user.id):
-                    trial_message += "\n\nПриглашение сохранено. Бонус 30 дней начислится после настройки VPN-сервера."
-            except (PanelNotConfigured, PanelError, httpx.HTTPError, ValueError):
-                logging.exception("Could not apply referral reward for %s", referrer_id)
-                trial_message += "\n\nПриглашение сохранено, но бонус активируется после настройки VPN-сервера администратором."
+                await message.bot.send_message(referrer_id,
+                    "🎉 Друг присоединился по твоей ссылке! На баланс начислено 300 RUB.",
+                    reply_markup=bottom_menu())
+            except Exception:
+                logging.info("Could not notify referrer %s", referrer_id)
     await message.answer(home_text(message.from_user.first_name or "") + trial_message,
                          parse_mode="HTML", reply_markup=home_actions())
 
@@ -147,13 +123,37 @@ async def menu_subscription(message: Message):
     await message.answer(text, reply_markup=bottom_menu())
 
 
+@dp.message(F.text == "👤 Профиль")
+async def menu_profile(message: Message):
+    user = await db.get_user(message.from_user.id)
+    sub = await db.latest_subscription(message.from_user.id)
+    status = (f"✅ Активна до {format_expiry(sub['expires_at'])}"
+              if subscription_active(sub) else "Нет активной подписки")
+    await message.answer(
+        f"👤 Профиль\n\nИмя: {html.escape(message.from_user.full_name or '')}\n"
+        f"Telegram ID: <code>{message.from_user.id}</code>\n"
+        f"Баланс: <b>{user['balance'] if user else 0} {settings.currency}</b>\n"
+        f"Подписка: {status}\n\nПополнение баланса пока недоступно.",
+        parse_mode="HTML", reply_markup=bottom_menu())
+
+
+@dp.message(F.text == "💰 Баланс")
+async def menu_balance(message: Message):
+    user = await db.get_user(message.from_user.id)
+    await message.answer(
+        f"💰 Баланс: {user['balance'] if user else 0} {settings.currency}\n"
+        "Пополнение пока недоступно. Бонусы за приглашения можно потратить на тарифы.",
+        reply_markup=bottom_menu())
+
+
 @dp.message(F.text == "📦 Тарифы")
 async def menu_plans(message: Message):
-    periods = "\n".join(f"• {plan.title}" for plan in PLANS)
+    user = await db.get_user(message.from_user.id)
+    periods = "\n".join(f"• {plan.title} — {plan.price} {settings.currency}" for plan in PLANS)
     await message.answer(
         "📦 Тарифы SEXVPN\n\n" + periods +
-        "\n\nЦены и покупка появятся здесь после подключения оплаты.",
-        reply_markup=bottom_menu())
+        "\n\nВыбери тариф для покупки с баланса.",
+        reply_markup=plans_menu(PLANS, user["balance"] if user else 0))
 
 
 @dp.message(F.text.in_({"📲 Как подключить", "📲 Инструкция"}))
@@ -185,9 +185,9 @@ async def menu_referral(message: Message):
 async def send_referral(bot: Bot, chat_id: int, telegram_id: int, reply_markup=None):
     me = await bot.get_me()
     count = await db.referral_stats(telegram_id)
-    text = ("🎁 <b>Пригласи друга — получи 30 дней VPN</b>\n\n"
+    text = ("🎁 <b>Пригласи друга — получи 300 RUB на баланс</b>\n\n"
             "Поделись ссылкой ниже. Когда новый пользователь впервые запустит бота, "
-            "тебе автоматически начислят 30 дней.\n\n"
+            "тебе автоматически начислят бонус, который можно потратить на тариф.\n\n"
             f"👥 Приглашено друзей: <b>{count}</b>\n"
             f"🔗 <code>https://t.me/{me.username}?start=ref_{telegram_id}</code>")
     await bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=reply_markup)
@@ -338,12 +338,28 @@ async def balance(callback: CallbackQuery):
     await callback.answer()
 
 
+@dp.callback_query(F.data == "profile")
+async def profile(callback: CallbackQuery):
+    user = await db.get_user(callback.from_user.id)
+    sub = await db.latest_subscription(callback.from_user.id)
+    active = subscription_active(sub)
+    status = (f"✅ Активна до {format_expiry(sub['expires_at'])}" if active else "Нет активной подписки")
+    text = (f"👤 Профиль\n\nИмя: {html.escape(callback.from_user.full_name or '')}\n"
+            f"Telegram ID: <code>{callback.from_user.id}</code>\n"
+            f"Баланс: <b>{user['balance'] if user else 0} {settings.currency}</b>\n"
+            f"Подписка: {status}\n\nПополнение баланса пока недоступно.")
+    await callback.message.edit_text(text, parse_mode="HTML", reply_markup=back_menu())
+    await callback.answer()
+
+
 @dp.callback_query(F.data == "plans")
 async def plans(callback: CallbackQuery):
-    periods = "\n".join(f"• {plan.title}" for plan in PLANS)
+    user = await db.get_user(callback.from_user.id)
+    periods = "\n".join(f"• {plan.title} — {plan.price} {settings.currency}" for plan in PLANS)
     await callback.message.edit_text(
         "📦 Тарифы SEXVPN\n\n" + periods +
-        "\n\nОплата тарифов появится после подключения платёжной системы.", reply_markup=back_menu())
+        "\n\nВыбери тариф для покупки с баланса.",
+        reply_markup=plans_menu(PLANS, user["balance"] if user else 0))
     await callback.answer()
 
 
@@ -355,7 +371,7 @@ async def referral(callback: CallbackQuery):
 
 @dp.callback_query(F.data == "topup")
 async def topup(callback: CallbackQuery):
-    await callback.message.edit_text("💳 Пополнение появится здесь после подключения оплаты.", reply_markup=None)
+    await callback.message.edit_text("💳 Пополнение баланса пока недоступно.", reply_markup=back_menu())
     await callback.answer()
 
 
@@ -378,7 +394,33 @@ async def buy(callback: CallbackQuery):
     if not plan:
         await callback.answer("Тариф не найден", show_alert=True)
         return
-    await callback.answer("Оплата тарифов скоро появится в боте.", show_alert=True)
+    try:
+        await db.change_balance(callback.from_user.id, -plan.price, f"purchase:{plan.code}")
+    except ValueError:
+        await callback.answer("Недостаточно средств. Реферальные бонусы и начисления появятся на балансе.", show_alert=True)
+        return
+    try:
+        starts_at, expires_at = await db.next_subscription_period(callback.from_user.id, plan.days)
+        previous = await db.latest_subscription(callback.from_user.id)
+        if previous and previous["panel_client_id"] and previous["connection_uri"]:
+            try:
+                client_id = await provider.set_expiry(previous["panel_client_id"], previous["connection_uri"], expires_at)
+                credentials = {"client_id": client_id, "subscription_url": previous["connection_uri"]}
+            except PanelRecordNotFound:
+                credentials = await provider.provision(callback.from_user.id, expires_at)
+        else:
+            credentials = await provider.provision(callback.from_user.id, expires_at)
+        await db.record_subscription(callback.from_user.id, plan.code, starts_at, expires_at,
+                                     credentials["client_id"], credentials["subscription_url"])
+    except (PanelNotConfigured, PanelError, httpx.HTTPError, ValueError):
+        logging.exception("Plan purchase provisioning failed for %s", callback.from_user.id)
+        await db.change_balance(callback.from_user.id, plan.price, f"refund:{plan.code}")
+        await callback.answer("Не удалось выдать VPN. Списание отменено, попробуй позже.", show_alert=True)
+        return
+    await callback.message.edit_text(
+        f"✅ Тариф «{plan.title}» активирован до {format_expiry(expires_at.isoformat())}.\n\n"
+        "Открой профиль или раздел подписки, чтобы получить ссылку.", reply_markup=back_menu())
+    await callback.answer("Тариф куплен")
 
 
 async def register_commands(bot: Bot) -> None:
