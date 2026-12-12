@@ -1,19 +1,6 @@
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, ReplyKeyboardMarkup
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from .config import settings
-
-
-def bottom_menu():
-    return ReplyKeyboardMarkup(
-        keyboard=[
-            [KeyboardButton(text="⚡ Подключить"), KeyboardButton(text="👤 Подписка")],
-            [KeyboardButton(text="🎁 Пригласить"), KeyboardButton(text="📦 Тарифы")],
-            [KeyboardButton(text="📲 Инструкция"), KeyboardButton(text="🆘 Помощь")],
-        ],
-        resize_keyboard=True,
-        is_persistent=True,
-        input_field_placeholder="Выбери действие",
-    )
 
 
 def back_menu():

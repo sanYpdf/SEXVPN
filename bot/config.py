@@ -15,6 +15,7 @@ class Settings(BaseSettings):
     panel_inbound_ids: str = ""
     support_username: str = ""
     payment_url_template: str = ""
+    banner_image_path: str = "assets/banner.jpg"
 
     @property
     def selected_panel_inbound_ids(self) -> list[int]:

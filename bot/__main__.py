@@ -1,17 +1,18 @@
 import asyncio
 import html
 import logging
+from pathlib import Path
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandStart
-from aiogram.types import BotCommand, BotCommandScopeChat, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, Message
+from aiogram.types import BotCommand, BotCommandScopeChat, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, Message, FSInputFile, ReplyKeyboardRemove
 
 from .config import settings
 from .db import Database
-from .keyboards import back_menu, bottom_menu, home_actions, subscription_menu, support_menu, plans_menu, topup_menu, profile_menu
+from .keyboards import back_menu, home_actions, subscription_menu, support_menu, plans_menu, topup_menu, profile_menu
 from .panel import PanelError, PanelNotConfigured, PanelRecordNotFound, provider
 from .plans import PLANS, get_plan
 
@@ -74,11 +75,18 @@ async def start(message: Message):
             try:
                 await message.bot.send_message(referrer_id,
                     "🎉 Друг присоединился по твоей ссылке! На баланс начислено 300 RUB.",
-                    reply_markup=bottom_menu())
+                    )
             except Exception:
                 logging.info("Could not notify referrer %s", referrer_id)
-    await message.answer(home_text(message.from_user.first_name or "") + trial_message,
-                         parse_mode="HTML", reply_markup=home_actions())
+    caption = home_text(message.from_user.first_name or "") + trial_message
+    banner = Path(settings.banner_image_path)
+    if banner.is_file():
+        await message.answer_photo(FSInputFile(banner), caption=caption, parse_mode="HTML",
+                                   reply_markup=home_actions())
+        await message.answer("Для навигации используй кнопки под баннером.", reply_markup=ReplyKeyboardRemove())
+    else:
+        await message.answer(caption, parse_mode="HTML", reply_markup=home_actions())
+        await message.answer("Для навигации используй кнопки под сообщением.", reply_markup=ReplyKeyboardRemove())
 
 
 @dp.message(Command("help"))
@@ -92,7 +100,7 @@ async def help_cmd(message: Message):
     )
     if message.from_user.id in settings.admins:
         text += "\n\nАдминистратор: /inbounds, /issue <telegram_id> <дней>, /addbalance <telegram_id> <сумма>, /stats"
-    await message.answer(text, reply_markup=bottom_menu())
+    await message.answer(text, reply_markup=home_actions())
 
 
 @dp.message(F.text.in_({"⚡ Подключить VPN", "⚡ Подключить"}))
@@ -100,15 +108,15 @@ async def menu_connect(message: Message):
     sub = await db.latest_subscription(message.from_user.id)
     if not sub or not subscription_active(sub) or not sub["connection_uri"]:
         return await message.answer(
-            "🔐 Подписка пока не активна. После оформления тарифа здесь появится твоя персональная ссылка.",
-            reply_markup=bottom_menu())
+            "🔐 Подписка пока не активна. Выбери тариф и оплати его с баланса.",
+            reply_markup=home_actions())
     link = html.escape(sub["connection_uri"])
     await message.answer(
         "🔗 <b>Твоя персональная ссылка подписки</b>\n\n"
         f"<code>{link}</code>\n\n"
         "Скопируй ссылку и добавь её в VPN-приложение через «Добавить подписку». "
         "Не пересылай её другим — она даёт доступ к твоим серверам.",
-        parse_mode="HTML", reply_markup=bottom_menu())
+        parse_mode="HTML", reply_markup=home_actions())
 
 
 @dp.message(F.text.in_({"👤 Моя подписка", "👤 Подписка"}))
@@ -120,7 +128,7 @@ async def menu_subscription(message: Message):
         active = subscription_active(sub)
         status = "✅ Активна" if active else "⌛ Истекла"
         text = f"👤 Моя подписка\n\n{status}\nДействует до: {format_expiry(sub['expires_at'])}"
-    await message.answer(text, reply_markup=bottom_menu())
+    await message.answer(text, reply_markup=home_actions())
 
 
 @dp.message(F.text == "📦 Тарифы")
@@ -142,7 +150,7 @@ async def menu_guide(message: Message):
         "3. Вставь ссылку, сохрани её и обнови список серверов.\n"
         "4. Выбери сервер и подключись.\n\n"
         "Если серверы не появились, обнови подписку ещё раз.",
-        reply_markup=bottom_menu())
+        reply_markup=home_actions())
 
 
 @dp.message(F.text == "🆘 Помощь")
@@ -156,7 +164,7 @@ async def menu_support(message: Message):
 
 @dp.message(F.text == "🎁 Пригласить")
 async def menu_referral(message: Message):
-    await send_referral(message.bot, message.chat.id, message.from_user.id, reply_markup=bottom_menu())
+    await send_referral(message.bot, message.chat.id, message.from_user.id, reply_markup=back_menu())
 
 
 async def send_referral(bot: Bot, chat_id: int, telegram_id: int, reply_markup=None):
@@ -263,7 +271,12 @@ async def issue(message: Message):
 
 @dp.callback_query(F.data == "home")
 async def home(callback: CallbackQuery):
-    await callback.message.edit_text(home_text(), reply_markup=home_actions(), parse_mode="HTML")
+    banner = Path(settings.banner_image_path)
+    if banner.is_file():
+        await callback.message.answer_photo(FSInputFile(banner), caption=home_text(),
+                                            parse_mode="HTML", reply_markup=home_actions())
+    else:
+        await callback.message.answer(home_text(), parse_mode="HTML", reply_markup=home_actions())
     await callback.answer()
 
 
@@ -273,8 +286,11 @@ async def connect(callback: CallbackQuery):
     if not sub or not subscription_active(sub) or not sub["connection_uri"]:
         await callback.message.edit_text(
             "🔐 Подписка пока не активна.\n\n"
-            "После оформления тарифа здесь появится твоя персональная ссылка. "
-            "Покупка тарифов пока настраивается.", reply_markup=None)
+            "Выбери тариф и оплати его с баланса.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="📦 Выбрать тариф", callback_data="plans")],
+                [InlineKeyboardButton(text="⬅️ В главное меню", callback_data="home")],
+            ]))
         return await callback.answer()
     link = html.escape(sub["connection_uri"])
     await callback.message.answer(
