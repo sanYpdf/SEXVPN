@@ -13,9 +13,10 @@ class Settings(BaseSettings):
     panel_api_token: str = ""
     panel_inbound_id: int = 0
     panel_inbound_ids: str = ""
-    support_username: str = ""
-    payment_url_template: str = ""
-    banner_image_path: str = "assets/banner.jpg"
+    support_username: str = "DskOfi"
+    yookassa_shop_id: str = ""
+    yookassa_secret_key: str = ""
+    banner_image_path: str = "assets/banner.png"
 
     @property
     def selected_panel_inbound_ids(self) -> list[int]:

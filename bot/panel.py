@@ -108,10 +108,9 @@ class ThreeXUIProvider:
         return {"client_id": email, "email": email, "sub_id": sub_id,
                 "subscription_url": subscription_url, "node_count": len(links)}
 
-    async def set_expiry(self, client_identifier: str, subscription_url: str, expires_at: datetime):
-        """Resolve older stored client IDs from the subscription ID, then reset expiry."""
+    async def update_client(self, client_identifier: str, subscription_url: str, fields: dict):
+        """Update a panel client, resolving legacy stored UUIDs through its subId."""
         self._configured()
-        expiry_ms = int(expires_at.astimezone(timezone.utc).timestamp() * 1000)
         async with self._client() as client:
             email = client_identifier
             # Older bot builds stored the protocol UUID instead of the client's email.
@@ -135,10 +134,19 @@ class ThreeXUIProvider:
                         raise PanelError("Не удалось найти email клиента по Sub ID в 3x-ui.")
             response = await client.post(
                 self._url(f"/panel/api/clients/update/{quote(email, safe='')}"),
-                json={"enable": True, "expiryTime": expiry_ms},
+                json=fields,
             )
             self._unwrap(response)
         return email
+
+    async def set_expiry(self, client_identifier: str, subscription_url: str, expires_at: datetime):
+        """Set client expiry and ensure the client is enabled."""
+        expiry_ms = int(expires_at.astimezone(timezone.utc).timestamp() * 1000)
+        return await self.update_client(client_identifier, subscription_url,
+                                        {"enable": True, "expiryTime": expiry_ms})
+
+    async def set_enabled(self, client_identifier: str, subscription_url: str, enabled: bool):
+        return await self.update_client(client_identifier, subscription_url, {"enable": enabled})
 
 
 provider = ThreeXUIProvider()
