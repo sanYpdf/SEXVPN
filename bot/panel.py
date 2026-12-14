@@ -44,7 +44,8 @@ class ThreeXUIProvider:
         payload = response.json()
         if not isinstance(payload, dict) or payload.get("success") is not True:
             message = payload.get("msg", "Неизвестный ответ 3x-ui") if isinstance(payload, dict) else "Неожиданный ответ 3x-ui"
-            if "record not found" in str(message).lower():
+            normalized_message = str(message).lower()
+            if "not found" in normalized_message or "no client" in normalized_message:
                 raise PanelRecordNotFound(f"3x-ui: {message}")
             raise PanelError(f"3x-ui: {message}")
         return payload.get("obj")

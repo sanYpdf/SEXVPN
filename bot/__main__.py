@@ -781,6 +781,7 @@ async def register_commands(bot: Bot) -> None:
         BotCommand(command="issue", description="Выдать подписку пользователю"),
         BotCommand(command="revoke", description="Отключить подписку пользователя"),
         BotCommand(command="delete_subscriptions", description="Удалить все подписки пользователя"),
+        BotCommand(command="gift3", description="Подарить всем 3 дня VPN"),
         BotCommand(command="users", description="Список зарегистрированных пользователей"),
         BotCommand(command="stats", description="Статистика бота"),
         BotCommand(command="myid", description="Показать Telegram ID"),
