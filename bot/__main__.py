@@ -152,9 +152,44 @@ async def apply_referral_reward(bot: Bot, referred_id: int, referrer_id: int):
                 reply_markup=connection_menu())
         except Exception:
             logging.info("Could not notify referrer %s", referrer_id)
-    except (PanelNotConfigured, PanelError, httpx.HTTPError, ValueError):
-        await db.release_referral_reward(referred_id, referrer_id)
+    except Exception:
+        try:
+            await db.release_referral_reward(referred_id, referrer_id)
+        except Exception:
+            logging.exception("Could not release referral reward claim for %s", referred_id)
         logging.exception("Could not grant referral subscription to %s", referrer_id)
+
+
+async def retry_pending_referral_rewards(bot: Bot):
+    while True:
+        try:
+            await db.reset_stale_referral_rewards()
+            for referred_id, referrer_id in await db.pending_referral_pairs():
+                await apply_referral_reward(bot, referred_id, referrer_id)
+        except Exception:
+            logging.exception("Could not retry pending referral rewards")
+        await asyncio.sleep(60)
+
+
+async def repair_active_subscription(telegram_id: int):
+    sub = await db.latest_subscription(telegram_id)
+    if not subscription_active(sub):
+        return
+    expires_at = datetime.fromisoformat(sub["expires_at"])
+    if sub["panel_client_id"] and sub["connection_uri"]:
+        try:
+            client_id = await provider.set_expiry(
+                sub["panel_client_id"], sub["connection_uri"], expires_at)
+            if client_id == sub["panel_client_id"]:
+                return
+            credentials = {"client_id": client_id, "subscription_url": sub["connection_uri"]}
+        except PanelRecordNotFound:
+            credentials = await provider.provision(telegram_id, expires_at)
+    else:
+        credentials = await provider.provision(telegram_id, expires_at)
+    await db.record_subscription(
+        telegram_id, sub["plan_code"], datetime.fromisoformat(sub["starts_at"]), expires_at,
+        credentials["client_id"], credentials["subscription_url"])
 
 
 async def notify_expired_subscriptions(bot: Bot):
@@ -205,6 +240,10 @@ async def start(message: Message):
         await apply_referral_reward(message.bot, message.from_user.id, referred_by)
     for referred_id in await db.pending_referrals_for(message.from_user.id):
         await apply_referral_reward(message.bot, referred_id, message.from_user.id)
+    try:
+        await repair_active_subscription(message.from_user.id)
+    except (PanelNotConfigured, PanelError, httpx.HTTPError, ValueError):
+        logging.exception("Could not repair subscription client for %s", message.from_user.id)
     caption = home_text(message.from_user.first_name or "") + trial_message
     banner = Path(settings.banner_image_path)
     if banner.is_file():
@@ -231,7 +270,9 @@ async def help_cmd(message: Message):
         "Команды: /start, /help"
     )
     if message.from_user.id in settings.admins:
-        text += "\n\nАдминистратор: /inbounds, /issue <telegram_id> <дней>, /revoke <telegram_id>, /stats"
+        text += ("\n\nАдминистратор: /inbounds, /issue <telegram_id> <дней>, "
+                 "/revoke <telegram_id>, /delete_subscriptions <telegram_id>, "
+                 "/users [страница], /stats")
     await send_screen(message, text, reply_markup=home_actions())
 
 
@@ -298,6 +339,31 @@ async def stats(message: Message):
     await message.answer(f"Пользователей: {users}\nАктивных подписок: {active}")
 
 
+@dp.message(Command("users"))
+async def list_registered_users(message: Message):
+    if message.from_user.id not in settings.admins:
+        return await message.answer("Команда доступна только администратору.")
+    args = (message.text or "").split()
+    if len(args) > 2 or (len(args) == 2 and not args[1].isdigit()):
+        return await message.answer("Формат: /users [страница]")
+    page = int(args[1]) if len(args) == 2 else 1
+    if page < 1:
+        return await message.answer("Номер страницы должен быть больше нуля.")
+
+    page_size = 25
+    total, users = await db.users_page(page_size, (page - 1) * page_size)
+    pages = max(1, (total + page_size - 1) // page_size)
+    if page > pages:
+        return await message.answer(f"Страницы {page} нет. Всего страниц: {pages}.")
+    lines = [f"👥 <b>Зарегистрированы в боте: {total}</b> · страница {page}/{pages}"]
+    for index, user in enumerate(users, start=(page - 1) * page_size + 1):
+        name = html.escape((user["first_name"] or "—").replace("\n", " ")[:64])
+        username = f" · @{html.escape(user['username'])}" if user["username"] else ""
+        registered = format_expiry(user["created_at"])
+        lines.append(f"\n{index}. {name}{username}\nID: <code>{user['telegram_id']}</code> · {registered}")
+    await message.answer("\n".join(lines), parse_mode="HTML")
+
+
 @dp.message(Command("revoke"))
 async def revoke_subscription(message: Message):
     if message.from_user.id not in settings.admins:
@@ -333,6 +399,44 @@ async def revoke_subscription(message: Message):
         await message.bot.send_message(telegram_id, "Твоя VPN-подписка отключена администратором.")
     except Exception:
         logging.info("Could not notify revoked user %s", telegram_id)
+
+
+@dp.message(Command("delete_subscriptions"))
+async def delete_user_subscriptions(message: Message):
+    if message.from_user.id not in settings.admins:
+        return await message.answer("Команда доступна только администратору.")
+    args = (message.text or "").split()
+    if len(args) != 2 or not args[1].isdigit():
+        return await message.answer("Формат: /delete_subscriptions <telegram_id>")
+
+    telegram_id = int(args[1])
+    if not await db.get_user(telegram_id):
+        return await message.answer("Пользователь не зарегистрирован в боте.")
+    subscriptions = await db.subscriptions_for(telegram_id)
+    if not subscriptions:
+        return await message.answer("У пользователя нет сохранённых подписок.")
+
+    panel_clients = {}
+    for sub in subscriptions:
+        if sub["panel_client_id"]:
+            panel_clients.setdefault(sub["panel_client_id"], sub["connection_uri"] or "")
+    removed_clients = 0
+    missing_clients = 0
+    for client_id, subscription_url in panel_clients.items():
+        try:
+            await provider.delete_client(client_id, subscription_url)
+            removed_clients += 1
+        except PanelRecordNotFound:
+            missing_clients += 1
+        except (PanelError, httpx.HTTPError) as exc:
+            logging.exception("Could not delete 3x-ui client for Telegram user %s", telegram_id)
+            return await message.answer(
+                f"Не удалось удалить профили 3x-ui. Записи в базе сохранены; повтори команду после исправления ошибки.\n{exc}")
+
+    deleted_rows = await db.delete_all_subscriptions(telegram_id)
+    await message.answer(
+        f"Удалено подписок пользователя {telegram_id}: {deleted_rows}.\n"
+        f"Профилей удалено из 3x-ui: {removed_clients}; уже отсутствовало: {missing_clients}.")
 
 
 @dp.message(Command("inbounds"))
@@ -626,6 +730,8 @@ async def register_commands(bot: Bot) -> None:
         BotCommand(command="inbounds", description="Список подключений 3x-ui"),
         BotCommand(command="issue", description="Выдать подписку пользователю"),
         BotCommand(command="revoke", description="Отключить подписку пользователя"),
+        BotCommand(command="delete_subscriptions", description="Удалить все подписки пользователя"),
+        BotCommand(command="users", description="Список зарегистрированных пользователей"),
         BotCommand(command="stats", description="Статистика бота"),
         BotCommand(command="myid", description="Показать Telegram ID"),
     ]
@@ -649,14 +755,19 @@ async def main():
     await db.init()
     bot = Bot(settings.bot_token)
     expiration_task = None
+    referral_task = None
     try:
         await register_commands(bot)
         expiration_task = asyncio.create_task(notify_expired_subscriptions(bot))
+        referral_task = asyncio.create_task(retry_pending_referral_rewards(bot))
         await dp.start_polling(bot)
     finally:
         if expiration_task:
             expiration_task.cancel()
             await asyncio.gather(expiration_task, return_exceptions=True)
+        if referral_task:
+            referral_task.cancel()
+            await asyncio.gather(referral_task, return_exceptions=True)
         await bot.session.close()
 
 

@@ -148,5 +148,26 @@ class ThreeXUIProvider:
     async def set_enabled(self, client_identifier: str, subscription_url: str, enabled: bool):
         return await self.update_client(client_identifier, subscription_url, {"enable": enabled})
 
+    async def delete_client(self, client_identifier: str, subscription_url: str):
+        """Permanently remove a panel client, resolving legacy IDs through its subscription URL."""
+        self._configured()
+        email = client_identifier
+        path = urlsplit(subscription_url).path.rstrip("/")
+        sub_id = path.rsplit("/", 1)[-1] if path else ""
+        async with self._client() as client:
+            if sub_id:
+                result = self._unwrap(await client.get(
+                    self._url(f"/panel/api/clients/get/subId/{quote(sub_id, safe='')}")))
+                records = result if isinstance(result, list) else [result]
+                record = next((item for item in records if isinstance(item, dict)), None)
+                client_data = record.get("client") if record and isinstance(record.get("client"), dict) else record
+                if client_data:
+                    email = str(client_data.get("email") or "")
+            if not email:
+                raise PanelError("Не удалось определить клиента 3x-ui для удаления.")
+            self._unwrap(await client.post(
+                self._url(f"/panel/api/clients/del/{quote(email, safe='')}")))
+        return email
+
 
 provider = ThreeXUIProvider()
