@@ -272,7 +272,7 @@ async def help_cmd(message: Message):
     if message.from_user.id in settings.admins:
         text += ("\n\nАдминистратор: /inbounds, /issue <telegram_id> <дней>, "
                  "/revoke <telegram_id>, /delete_subscriptions <telegram_id>, "
-                 "/users [страница], /stats")
+                 "/gift3 (подарить всем 3 дня), /users [страница], /stats")
     await send_screen(message, text, reply_markup=home_actions())
 
 
@@ -502,6 +502,56 @@ async def issue(message: Message):
         return await message.answer(f"Подписка создана в 3x-ui, но бот не смог написать пользователю.\n"
                                     f"Отправь ссылку подписки ему безопасно:\n{credentials['subscription_url']}")
     await message.answer(f"Выдана индивидуальная подписка Telegram ID {telegram_id}: {credentials['node_count']} узлов, до {expiry_text}.")
+
+
+@dp.message(Command("gift3"))
+async def gift_three_days_to_all(message: Message):
+    if message.from_user.id not in settings.admins:
+        return await message.answer("Команда доступна только администратору.")
+    user_ids = await db.all_user_ids()
+    if not user_ids:
+        return await message.answer("В боте пока нет зарегистрированных пользователей.")
+
+    gifted = 0
+    failed = []
+    for telegram_id in user_ids:
+        try:
+            starts_at, expires_at = await db.next_subscription_period(telegram_id, 3)
+            previous = await db.latest_subscription(telegram_id)
+            if previous and previous["panel_client_id"] and previous["connection_uri"]:
+                try:
+                    client_id = await provider.set_expiry(
+                        previous["panel_client_id"], previous["connection_uri"], expires_at)
+                    credentials = {"client_id": client_id, "subscription_url": previous["connection_uri"]}
+                except PanelRecordNotFound:
+                    credentials = await provider.provision(telegram_id, expires_at)
+            else:
+                credentials = await provider.provision(telegram_id, expires_at)
+            await db.record_subscription(telegram_id, "gift-3d", starts_at, expires_at,
+                                         credentials["client_id"], credentials["subscription_url"])
+            gifted += 1
+            try:
+                await message.bot.send_message(
+                    telegram_id,
+                    "🎁 Небольшой подарок для тебя! Мы дарим 3 дня VPN-подписки. "
+                    "Пусть они принесут больше спокойствия, приятных разговоров и хороших впечатлений. "
+                    "Желаем тебе отличного дня!\n\n"
+                    f"Подписка активна до {format_expiry(expires_at.isoformat())}. "
+                    "Ссылка доступна в разделе «Мой VPN».",
+                    reply_markup=connection_menu())
+            except TelegramAPIError:
+                logging.info("Gifted subscription to %s, but could not deliver gift message", telegram_id)
+        except (PanelNotConfigured, PanelError, httpx.HTTPError, ValueError):
+            logging.exception("Could not gift subscription to Telegram user %s", telegram_id)
+            failed.append(telegram_id)
+        await asyncio.sleep(0.05)
+
+    report = f"🎁 Подарок обработан. Выдано 3 дня: {gifted} из {len(user_ids)}."
+    if failed:
+        report += "\nНе удалось выдать пользователям: " + ", ".join(map(str, failed[:20]))
+        if len(failed) > 20:
+            report += f" и ещё {len(failed) - 20}."
+    await message.answer(report)
 
 
 @dp.callback_query(F.data == "home")

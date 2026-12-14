@@ -387,6 +387,11 @@ class Database:
                 (limit, offset))).fetchall()
             return count["n"], rows
 
+    async def all_user_ids(self) -> list[int]:
+        async with self.connect() as db:
+            rows = await (await db.execute("SELECT telegram_id FROM users ORDER BY telegram_id")).fetchall()
+            return [row["telegram_id"] for row in rows]
+
     async def pending_expired_subscriptions(self) -> list:
         async with self.connect() as db:
             rows = await (await db.execute("""
