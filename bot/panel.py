@@ -59,15 +59,11 @@ class ThreeXUIProvider:
 
     async def provision(self, telegram_id: int, expires_at: datetime):
         self._configured()
-        inbound_ids = settings.selected_panel_inbound_ids
-        if not inbound_ids:
-            raise PanelNotConfigured("Укажи PANEL_INBOUND_ID или PANEL_INBOUND_IDS в .env и перезапусти бота.")
-
         inbounds = await self.list_inbounds()
         by_id = {int(item.get("id", 0)): item for item in inbounds}
-        missing = [inbound_id for inbound_id in inbound_ids if inbound_id not in by_id]
-        if missing:
-            raise PanelError(f"Inbound ID {', '.join(map(str, missing))} не найден. Проверь результат /inbounds.")
+        usable_ids = [inbound_id for inbound_id, item in by_id.items() if item.get("enable") is True]
+        if not usable_ids:
+            raise PanelError("В 3x-ui нет включённых inbound для создания VPN-подписки.")
         email = f"tg-{telegram_id}-{uuid4().hex[:10]}"
         sub_id = str(uuid4())
         expiry_ms = int(expires_at.astimezone(timezone.utc).timestamp() * 1000)
@@ -81,7 +77,7 @@ class ThreeXUIProvider:
                 "subId": sub_id,
                 "comment": f"telegram:{telegram_id}",
             },
-            "inboundIds": inbound_ids,
+            "inboundIds": usable_ids,
         }
 
         async with self._client() as client:
@@ -141,10 +137,60 @@ class ThreeXUIProvider:
         return email
 
     async def set_expiry(self, client_identifier: str, subscription_url: str, expires_at: datetime):
-        """Set client expiry and ensure the client is enabled."""
+        """Attach the client to all enabled inbounds, then set expiry and enable it."""
+        client_identifier = await self.attach_enabled_inbounds(client_identifier, subscription_url)
         expiry_ms = int(expires_at.astimezone(timezone.utc).timestamp() * 1000)
         return await self.update_client(client_identifier, subscription_url,
                                         {"enable": True, "expiryTime": expiry_ms})
+
+    async def attach_enabled_inbounds(self, client_identifier: str, subscription_url: str) -> str:
+        """Keep an existing subscription attached to every currently enabled inbound."""
+        self._configured()
+        enabled_ids = [int(item["id"]) for item in await self.list_inbounds()
+                       if item.get("enable") is True and item.get("id") is not None]
+        if not enabled_ids:
+            raise PanelError("В 3x-ui нет включённых inbound для VPN-подписки.")
+
+        path = urlsplit(subscription_url).path.rstrip("/")
+        sub_id = path.rsplit("/", 1)[-1] if path else ""
+        if not sub_id:
+            return client_identifier
+
+        async with self._client() as client:
+            result = self._unwrap(await client.get(
+                self._url(f"/panel/api/clients/get/subId/{quote(sub_id, safe='')}")))
+            records = result if isinstance(result, list) else [result]
+            record = next((item for item in records if isinstance(item, dict)
+                           and isinstance(item.get("client"), dict)
+                           and item["client"].get("email") == client_identifier), None)
+            if record is None:
+                record = next((item for item in records if isinstance(item, dict)), None)
+            if not record:
+                raise PanelRecordNotFound("3x-ui: подписка с таким Sub ID не найдена.")
+            client_data = record.get("client") if isinstance(record.get("client"), dict) else record
+            email = str(client_data.get("email") or client_identifier)
+            attached_ids = {int(value) for value in (record.get("inboundIds") or [])
+                            if str(value).isdigit()}
+            missing_ids = [inbound_id for inbound_id in enabled_ids if inbound_id not in attached_ids]
+            if missing_ids:
+                response = await client.post(
+                    self._url(f"/panel/api/clients/{quote(email, safe='')}/attach"),
+                    json={"inboundIds": missing_ids},
+                )
+                self._unwrap(response)
+        return email
+
+    async def subscription_link_count(self, subscription_url: str) -> int:
+        """Count currently advertised connection links for a saved subscription URL."""
+        self._configured()
+        path = urlsplit(subscription_url).path.rstrip("/")
+        sub_id = path.rsplit("/", 1)[-1] if path else ""
+        if not sub_id:
+            return 0
+        async with self._client() as client:
+            result = self._unwrap(await client.get(
+                self._url(f"/panel/api/clients/subLinks/{quote(sub_id, safe='')}")))
+        return len(result) if isinstance(result, list) else 0
 
     async def set_enabled(self, client_identifier: str, subscription_url: str, enabled: bool):
         return await self.update_client(client_identifier, subscription_url, {"enable": enabled})

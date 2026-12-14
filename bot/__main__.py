@@ -278,6 +278,10 @@ async def help_cmd(message: Message):
 
 @dp.message(F.text.in_({"🔐 Мой VPN", "⚡ VPN", "⚡ Подключить VPN", "⚡ Подключить"}))
 async def menu_connect(message: Message):
+    try:
+        await repair_active_subscription(message.from_user.id)
+    except (PanelNotConfigured, PanelError, httpx.HTTPError, ValueError):
+        logging.exception("Could not sync enabled inbounds for %s", message.from_user.id)
     sub = await db.latest_subscription(message.from_user.id)
     await send_screen(message, my_vpn_text(message.from_user, sub),
                       parse_mode="HTML", reply_markup=connection_menu())
@@ -477,7 +481,7 @@ async def issue(message: Message):
                 credentials = {
                     "client_id": panel_email,
                     "subscription_url": previous["connection_uri"],
-                    "node_count": len(settings.selected_panel_inbound_ids),
+                    "node_count": await provider.subscription_link_count(previous["connection_uri"]),
                 }
             except PanelRecordNotFound:
                 logging.warning("Stored panel client not found; creating replacement for Telegram user %s", telegram_id)
