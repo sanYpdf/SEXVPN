@@ -219,6 +219,7 @@ async def start(message: Message):
     is_new = await db.upsert_user(message.from_user, referrer_id)
     await delete_previous_screen(message.bot, message.chat.id, message.from_user.id)
     trial_message = ""
+    trial_activated = False
     if is_new:
         await db.ensure_trial_record(message.from_user.id)
     if await db.initial_trial_pending(message.from_user.id):
@@ -229,6 +230,7 @@ async def start(message: Message):
                                                       credentials["client_id"], credentials["subscription_url"],
                                                       await db.initial_trial_created_at(message.from_user.id))
             await db.mark_initial_trial_granted(message.from_user.id)
+            trial_activated = True
             trial_message = (f"\n\n✅ Твои <b>3 бесплатных дня</b> активированы до {format_expiry(expiry.isoformat())}."
                              "\nОткрой «Мой VPN», чтобы получить ссылку.")
         except (PanelNotConfigured, PanelError, httpx.HTTPError, ValueError):
@@ -248,9 +250,10 @@ async def start(message: Message):
     banner = Path(settings.banner_image_path)
     if banner.is_file():
         sent = await message.answer_photo(FSInputFile(banner), caption=caption, parse_mode="HTML",
-                                          reply_markup=home_actions())
+                                          reply_markup=connection_menu() if trial_activated else home_actions())
     else:
-        sent = await message.answer(caption, parse_mode="HTML", reply_markup=home_actions())
+        sent = await message.answer(caption, parse_mode="HTML",
+                                    reply_markup=connection_menu() if trial_activated else home_actions())
     await db.set_last_message_id(message.from_user.id, sent.message_id)
     # Remove reply keyboards left by older bot versions without leaving a cleanup message in chat.
     cleanup = await message.answer("Клавиатура скрыта.", reply_markup=ReplyKeyboardRemove())
@@ -729,7 +732,7 @@ async def activate_plan(callback: CallbackQuery, plan, *, order_id: int | None =
         return False
     await edit_callback_screen(callback,
         f"✅ Тариф «{plan.title}» активирован до {format_expiry(expires_at.isoformat())}.\n\n"
-        "Открой раздел «Мой VPN», чтобы посмотреть срок и получить ссылку.", reply_markup=back_menu())
+        "Открой раздел «Мой VPN», чтобы посмотреть срок и получить ссылку.", reply_markup=connection_menu())
     await callback.answer("Тариф куплен")
     return True
 
