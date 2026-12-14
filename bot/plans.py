@@ -1,6 +1,9 @@
 from dataclasses import dataclass
 
 
+MAX_TRANSACTION_AMOUNT = 10_000
+
+
 @dataclass(frozen=True)
 class Plan:
     code: str
@@ -9,11 +12,10 @@ class Plan:
     price: int  # integer minor currency units; RUB whole units for this starter
 
 
-# Edit these starter examples before opening the bot to customers.
 PLANS = (
-    Plan("30d", "30 дней", 30, 300),
-    Plan("90d", "90 дней", 90, 800),
-    Plan("365d", "365 дней", 365, 2500),
+    Plan("30d", "30 дней", 30, 139),
+    Plan("180d", "180 дней", 180, 649),
+    Plan("365d", "365 дней", 365, 1099),
 )
 
 

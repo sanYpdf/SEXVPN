@@ -14,9 +14,9 @@ class Settings(BaseSettings):
     panel_inbound_id: int = 0
     panel_inbound_ids: str = ""
     support_username: str = "DskOfi"
-    operator_name: str = ""
-    operator_contact_email: str = ""
-    payment_max_amount: int = 10000
+    platega_merchant_id: str = ""
+    platega_secret: str = ""
+    platega_base_url: str = "https://api.payplatform.cc"
     banner_image_path: str = "assets/banner.png"
 
     @property

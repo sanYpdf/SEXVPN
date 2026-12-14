@@ -31,7 +31,6 @@ class Database:
                     telegram_id INTEGER PRIMARY KEY,
                     username TEXT,
                     first_name TEXT NOT NULL DEFAULT '',
-                    balance INTEGER NOT NULL DEFAULT 0 CHECK(balance >= 0),
                     created_at TEXT NOT NULL,
                     last_message_id INTEGER
                 );
@@ -42,22 +41,17 @@ class Database:
                     starts_at TEXT NOT NULL,
                     expires_at TEXT NOT NULL,
                     status TEXT NOT NULL,
+                    expiration_notified_at TEXT,
                     panel_client_id TEXT,
                     connection_uri TEXT
                 );
                 CREATE INDEX IF NOT EXISTS subscriptions_user_expiry
                     ON subscriptions(telegram_id, expires_at);
-                CREATE TABLE IF NOT EXISTS ledger (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    telegram_id INTEGER NOT NULL REFERENCES users(telegram_id),
-                    amount INTEGER NOT NULL,
-                    reason TEXT NOT NULL,
-                    created_at TEXT NOT NULL
-                );
                 CREATE TABLE IF NOT EXISTS referrals (
                     referred_id INTEGER PRIMARY KEY REFERENCES users(telegram_id),
                     referrer_id INTEGER NOT NULL REFERENCES users(telegram_id),
-                    rewarded_at TEXT
+                    rewarded_at TEXT,
+                    reward_status TEXT NOT NULL DEFAULT 'pending'
                 );
                 CREATE TABLE IF NOT EXISTS trials (
                     telegram_id INTEGER PRIMARY KEY REFERENCES users(telegram_id),
@@ -65,24 +59,129 @@ class Database:
                     granted_at TEXT,
                     created_at TEXT NOT NULL
                 );
-                CREATE TABLE IF NOT EXISTS referral_rewards (
-                    referred_id INTEGER PRIMARY KEY REFERENCES users(telegram_id),
-                    expires_at TEXT NOT NULL,
-                    status TEXT NOT NULL DEFAULT 'pending'
+                CREATE TABLE IF NOT EXISTS plan_orders (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    telegram_id INTEGER NOT NULL REFERENCES users(telegram_id),
+                    plan_code TEXT NOT NULL,
+                    amount INTEGER NOT NULL CHECK(amount > 0 AND amount <= 10000),
+                    payer_identifier TEXT NOT NULL,
+                    transaction_id TEXT UNIQUE,
+                    payment_url TEXT,
+                    status TEXT NOT NULL DEFAULT 'creating',
+                    created_at TEXT NOT NULL
                 );
             """)
             columns = {row[1] for row in await (await db.execute("PRAGMA table_info(referrals)")).fetchall()}
             user_columns = {row[1] for row in await (await db.execute("PRAGMA table_info(users)")).fetchall()}
             if "last_message_id" not in user_columns:
                 await db.execute("ALTER TABLE users ADD COLUMN last_message_id INTEGER")
+            if "checkout_email" in user_columns:
+                await db.execute("ALTER TABLE users DROP COLUMN checkout_email")
             if "rewarded_at" not in columns:
                 await db.execute("ALTER TABLE referrals ADD COLUMN rewarded_at TEXT")
+            if "reward_status" not in columns:
+                await db.execute("ALTER TABLE referrals ADD COLUMN reward_status TEXT NOT NULL DEFAULT 'pending'")
+                await db.execute("UPDATE referrals SET reward_status='granted' WHERE rewarded_at IS NOT NULL")
+            user_columns = {row[1] for row in await (await db.execute("PRAGMA table_info(users)")).fetchall()}
+            if "balance" in user_columns:
+                await db.execute("ALTER TABLE users DROP COLUMN balance")
+            await db.execute("DROP TABLE IF EXISTS ledger")
+            await db.execute("DROP TABLE IF EXISTS referral_rewards")
+            order_columns = {row[1] for row in await (await db.execute("PRAGMA table_info(plan_orders)")).fetchall()}
+            if "email" in order_columns and "payer_identifier" not in order_columns:
+                await db.execute("ALTER TABLE plan_orders RENAME COLUMN email TO payer_identifier")
             trial_columns = {row[1] for row in await (await db.execute("PRAGMA table_info(trials)")).fetchall()}
             if "created_at" not in trial_columns:
                 await db.execute("ALTER TABLE trials ADD COLUMN created_at TEXT NOT NULL DEFAULT ''")
-            reward_columns = {row[1] for row in await (await db.execute("PRAGMA table_info(referral_rewards)")).fetchall()}
-            if "status" not in reward_columns:
-                await db.execute("ALTER TABLE referral_rewards ADD COLUMN status TEXT NOT NULL DEFAULT 'granted'")
+            await db.execute("DROP TABLE IF EXISTS topups")
+            await db.execute("UPDATE referrals SET reward_status='pending' WHERE reward_status='processing'")
+            subscription_columns = {row[1] for row in await (await db.execute("PRAGMA table_info(subscriptions)")).fetchall()}
+            if "expiration_notified_at" not in subscription_columns:
+                await db.execute("ALTER TABLE subscriptions ADD COLUMN expiration_notified_at TEXT")
+
+    async def create_plan_order(self, telegram_id: int, plan_code: str, amount: int,
+                                payer_identifier: str) -> int:
+        from .plans import MAX_TRANSACTION_AMOUNT, get_plan
+
+        plan = get_plan(plan_code)
+        if not plan or amount != plan.price or amount < 1 or amount > MAX_TRANSACTION_AMOUNT:
+            raise ValueError("Заказ не соответствует выбранному тарифу")
+        async with self.connect() as db:
+            cur = await db.execute(
+                "INSERT INTO plan_orders(telegram_id,plan_code,amount,payer_identifier,status,created_at) VALUES(?,?,?,?, 'creating', ?)",
+                (telegram_id, plan_code, amount, payer_identifier, now_iso()))
+            await db.commit()
+            return cur.lastrowid
+
+    async def save_plan_order_payment(self, order_id: int, transaction_id: str, payment_url: str):
+        async with self.connect() as db:
+            await db.execute(
+                "UPDATE plan_orders SET transaction_id=?,payment_url=?,status='pending' WHERE id=? AND status='creating'",
+                (transaction_id, payment_url, order_id))
+            await db.commit()
+
+    async def fail_plan_order(self, order_id: int):
+        async with self.connect() as db:
+            await db.execute("UPDATE plan_orders SET status='failed' WHERE id=? AND status='creating'", (order_id,))
+            await db.commit()
+
+    async def get_plan_order(self, order_id: int, telegram_id: int):
+        async with self.connect() as db:
+            row = await (await db.execute(
+                "SELECT * FROM plan_orders WHERE id=? AND telegram_id=?", (order_id, telegram_id))).fetchone()
+            return row
+
+    async def claim_plan_order(self, order_id: int, telegram_id: int) -> bool:
+        async with self.connect() as db:
+            await db.execute("BEGIN IMMEDIATE")
+            cur = await db.execute(
+                "UPDATE plan_orders SET status='provisioning' WHERE id=? AND telegram_id=? AND status='pending'",
+                (order_id, telegram_id))
+            await db.commit()
+            return cur.rowcount == 1
+
+    async def complete_plan_order(self, order_id: int, telegram_id: int, plan_code: str,
+                                  starts_at: datetime, expires_at: datetime,
+                                  panel_client_id: str, connection_uri: str):
+        async with self.connect() as db:
+            await db.execute("PRAGMA foreign_keys = ON")
+            await db.execute("BEGIN IMMEDIATE")
+            order = await (await db.execute(
+                "SELECT status,plan_code FROM plan_orders WHERE id=? AND telegram_id=?",
+                (order_id, telegram_id))).fetchone()
+            if not order or order["status"] != "provisioning" or order["plan_code"] != plan_code:
+                await db.rollback()
+                raise ValueError("Заказ больше не ожидает активации")
+            current = await (await db.execute(
+                "SELECT id FROM subscriptions WHERE telegram_id=? ORDER BY id DESC LIMIT 1",
+                (telegram_id,))).fetchone()
+            values = (plan_code, starts_at.isoformat(), expires_at.isoformat(), "active",
+                      panel_client_id, connection_uri)
+            if current:
+                await db.execute(
+                    "UPDATE subscriptions SET plan_code=?,starts_at=?,expires_at=?,status=?,panel_client_id=?,connection_uri=?,expiration_notified_at=NULL WHERE id=?",
+                    (*values, current["id"]))
+            else:
+                await db.execute(
+                    "INSERT INTO subscriptions(telegram_id,plan_code,starts_at,expires_at,status,panel_client_id,connection_uri) VALUES(?,?,?,?,?,?,?)",
+                    (telegram_id, *values))
+            await db.execute("UPDATE plan_orders SET status='succeeded' WHERE id=?", (order_id,))
+            await db.commit()
+
+    async def release_plan_order(self, order_id: int, telegram_id: int):
+        async with self.connect() as db:
+            await db.execute(
+                "UPDATE plan_orders SET status='pending' WHERE id=? AND telegram_id=? AND status='provisioning'",
+                (order_id, telegram_id))
+            await db.commit()
+
+    async def cancel_plan_order(self, order_id: int, telegram_id: int):
+        async with self.connect() as db:
+            await db.execute(
+                "UPDATE plan_orders SET status='canceled' WHERE id=? AND telegram_id=? AND status='pending'",
+                (order_id, telegram_id))
+            await db.commit()
+
 
     async def upsert_user(self, user, referrer_id: int | None = None):
         async with self.connect() as db:
@@ -109,41 +208,43 @@ class Database:
             row = await (await db.execute("SELECT COUNT(*) n FROM referrals WHERE referrer_id=?", (telegram_id,))).fetchone()
             return row["n"]
 
-    async def reward_referral(self, referred_id: int, amount: int) -> bool:
-        """Credit the inviter once when a referred user first starts the bot."""
+    async def pending_referral_inviter(self, referred_id: int) -> int | None:
         async with self.connect() as db:
-            await db.execute("PRAGMA foreign_keys = ON")
-            await db.execute("BEGIN IMMEDIATE")
             row = await (await db.execute(
-                "SELECT referrer_id FROM referrals WHERE referred_id=? AND rewarded_at IS NULL",
+                "SELECT referrer_id FROM referrals WHERE referred_id=? AND reward_status='pending'",
                 (referred_id,))).fetchone()
-            if not row:
-                await db.rollback()
-                return False
-            referrer_id = row["referrer_id"]
-            await db.execute("UPDATE users SET balance=balance+? WHERE telegram_id=?", (amount, referrer_id))
-            await db.execute("INSERT INTO ledger(telegram_id,amount,reason,created_at) VALUES(?,?,?,?)",
-                             (referrer_id, amount, f"referral:{referred_id}", now_iso()))
-            await db.execute("UPDATE referrals SET rewarded_at=? WHERE referred_id=? AND rewarded_at IS NULL",
-                             (now_iso(), referred_id))
-            await db.commit()
-            return True
+            return row["referrer_id"] if row else None
 
-    async def change_balance(self, telegram_id: int, amount: int, reason: str) -> int:
-        """Atomically apply a signed balance change, refusing a negative balance."""
+    async def pending_referrals_for(self, referrer_id: int) -> list[int]:
         async with self.connect() as db:
-            await db.execute("PRAGMA foreign_keys = ON")
+            rows = await (await db.execute(
+                "SELECT referred_id FROM referrals WHERE referrer_id=? AND reward_status='pending' ORDER BY referred_id",
+                (referrer_id,))).fetchall()
+            return [row["referred_id"] for row in rows]
+
+    async def claim_referral_reward(self, referred_id: int, referrer_id: int) -> bool:
+        async with self.connect() as db:
             await db.execute("BEGIN IMMEDIATE")
-            row = await (await db.execute("SELECT balance FROM users WHERE telegram_id=?", (telegram_id,))).fetchone()
-            if not row or row["balance"] + amount < 0:
-                await db.rollback()
-                raise ValueError("Недостаточно средств")
-            balance = row["balance"] + amount
-            await db.execute("UPDATE users SET balance=? WHERE telegram_id=?", (balance, telegram_id))
-            await db.execute("INSERT INTO ledger(telegram_id,amount,reason,created_at) VALUES(?,?,?,?)",
-                             (telegram_id, amount, reason, now_iso()))
+            cur = await db.execute(
+                "UPDATE referrals SET reward_status='processing' WHERE referred_id=? AND referrer_id=? AND reward_status='pending'",
+                (referred_id, referrer_id))
             await db.commit()
-            return balance
+            return cur.rowcount == 1
+
+    async def complete_referral_reward(self, referred_id: int, referrer_id: int) -> bool:
+        async with self.connect() as db:
+            cur = await db.execute(
+                "UPDATE referrals SET reward_status='granted',rewarded_at=? WHERE referred_id=? AND referrer_id=? AND reward_status='processing'",
+                (now_iso(), referred_id, referrer_id))
+            await db.commit()
+            return cur.rowcount == 1
+
+    async def release_referral_reward(self, referred_id: int, referrer_id: int):
+        async with self.connect() as db:
+            await db.execute(
+                "UPDATE referrals SET reward_status='pending' WHERE referred_id=? AND referrer_id=? AND reward_status='processing'",
+                (referred_id, referrer_id))
+            await db.commit()
 
     async def add_trial_subscription(self, telegram_id: int, code: str, days: int,
                                      panel_client_id: str, connection_uri: str,
@@ -158,24 +259,13 @@ class Database:
             start = max(now, datetime.fromisoformat(current["expires_at"])) if current and current["status"] == "active" and datetime.fromisoformat(current["expires_at"]) > now else (grant_start or now)
             expiry = start + timedelta(days=days)
             if current:
-                await db.execute("UPDATE subscriptions SET plan_code=?,starts_at=?,expires_at=?,status='active',panel_client_id=?,connection_uri=? WHERE id=?",
+                await db.execute("UPDATE subscriptions SET plan_code=?,starts_at=?,expires_at=?,status='active',panel_client_id=?,connection_uri=?,expiration_notified_at=NULL WHERE id=?",
                                  (code, start.isoformat(), expiry.isoformat(), panel_client_id, connection_uri, current["id"]))
             else:
                 await db.execute("INSERT INTO subscriptions(telegram_id,plan_code,starts_at,expires_at,status,panel_client_id,connection_uri) VALUES(?,?,?,?,?,?,?)",
                                  (telegram_id, code, start.isoformat(), expiry.isoformat(), "active", panel_client_id, connection_uri))
             await db.commit()
             return expiry
-
-    async def pending_referral(self, referred_id: int):
-        async with self.connect() as db:
-            return await (await db.execute("SELECT referrer_id FROM referrals WHERE referred_id=? AND rewarded_at IS NULL", (referred_id,))).fetchone()
-
-    async def mark_referral_rewarded(self, referred_id: int) -> bool:
-        async with self.connect() as db:
-            cur = await db.execute("UPDATE referrals SET rewarded_at=? WHERE referred_id=? AND rewarded_at IS NULL",
-                                   (now_iso(), referred_id))
-            await db.commit()
-            return cur.rowcount == 1
 
     async def initial_trial_pending(self, telegram_id: int) -> bool:
         async with self.connect() as db:
@@ -199,45 +289,6 @@ class Database:
                              (telegram_id, now_iso()))
             await db.commit()
 
-    async def record_referral_reward(self, referred_id: int, expires_at: datetime) -> bool:
-        async with self.connect() as db:
-            await db.execute("BEGIN IMMEDIATE")
-            cur = await db.execute("INSERT OR IGNORE INTO referral_rewards(referred_id,expires_at,status) VALUES(?,?,'granted')",
-                                   (referred_id, expires_at.isoformat()))
-            if cur.rowcount:
-                await db.execute("UPDATE referrals SET rewarded_at=? WHERE referred_id=? AND rewarded_at IS NULL",
-                                 (now_iso(), referred_id))
-            await db.commit()
-            return cur.rowcount == 1
-
-    async def queue_referral_reward(self, referred_id: int):
-        async with self.connect() as db:
-            await db.execute("INSERT OR IGNORE INTO referral_rewards(referred_id,expires_at,status) VALUES(?,?,'pending')",
-                             (referred_id, now_iso()))
-            await db.commit()
-
-    async def referral_reward_referrer(self, referred_id: int) -> int | None:
-        async with self.connect() as db:
-            row = await (await db.execute("SELECT referrer_id FROM referrals WHERE referred_id=?", (referred_id,))).fetchone()
-            return row["referrer_id"] if row else None
-
-    async def referral_reward_pending(self, referred_id: int) -> bool:
-        async with self.connect() as db:
-            row = await (await db.execute("SELECT 1 FROM referral_rewards WHERE referred_id=? AND status='pending'",
-                                          (referred_id,))).fetchone()
-            return bool(row)
-
-    async def complete_referral_reward(self, referred_id: int, expires_at: datetime) -> bool:
-        async with self.connect() as db:
-            await db.execute("BEGIN IMMEDIATE")
-            cur = await db.execute("UPDATE referral_rewards SET expires_at=?,status='granted' WHERE referred_id=? AND status='pending'",
-                                   (expires_at.isoformat(), referred_id))
-            if cur.rowcount:
-                await db.execute("UPDATE referrals SET rewarded_at=? WHERE referred_id=? AND rewarded_at IS NULL",
-                                 (now_iso(), referred_id))
-            await db.commit()
-            return cur.rowcount == 1
-
     async def get_user(self, telegram_id: int):
         async with self.connect() as db:
             await db.execute("PRAGMA foreign_keys = ON")
@@ -255,45 +306,6 @@ class Database:
             await db.execute("UPDATE users SET last_message_id=? WHERE telegram_id=?",
                              (message_id, telegram_id))
             await db.commit()
-
-    async def add_balance(self, telegram_id: int, amount: int, reason: str) -> int:
-        if amount <= 0:
-            raise ValueError("Amount must be positive")
-        async with self.connect() as db:
-            await db.execute("PRAGMA foreign_keys = ON")
-            await db.execute("BEGIN IMMEDIATE")
-            user = await (await db.execute("SELECT balance FROM users WHERE telegram_id=?", (telegram_id,))).fetchone()
-            if user is None:
-                raise ValueError("User has not started the bot")
-            balance = user["balance"] + amount
-            await db.execute("UPDATE users SET balance=? WHERE telegram_id=?", (balance, telegram_id))
-            await db.execute("INSERT INTO ledger(telegram_id, amount, reason, created_at) VALUES(?,?,?,?)",
-                             (telegram_id, amount, reason, now_iso()))
-            await db.commit()
-            return balance
-
-    async def buy_plan(self, telegram_id: int, code: str, days: int, price: int) -> datetime | None:
-        """Atomically debit balance and record the subscription after provider provisioning."""
-        now = datetime.now(timezone.utc)
-        async with self.connect() as db:
-            await db.execute("PRAGMA foreign_keys = ON")
-            await db.execute("BEGIN IMMEDIATE")
-            user = await (await db.execute("SELECT balance FROM users WHERE telegram_id=?", (telegram_id,))).fetchone()
-            if user is None or user["balance"] < price:
-                await db.rollback()
-                return None
-            previous = await (await db.execute("""SELECT expires_at FROM subscriptions
-                WHERE telegram_id=? AND status='active' AND expires_at>? ORDER BY expires_at DESC LIMIT 1""",
-                (telegram_id, now.isoformat()))).fetchone()
-            start = max(now, datetime.fromisoformat(previous["expires_at"])) if previous else now
-            expiry = start + timedelta(days=days)
-            await db.execute("UPDATE users SET balance=balance-? WHERE telegram_id=?", (price, telegram_id))
-            await db.execute("INSERT INTO subscriptions(telegram_id,plan_code,starts_at,expires_at,status) VALUES(?,?,?,?,?)",
-                             (telegram_id, code, start.isoformat(), expiry.isoformat(), "active"))
-            await db.execute("INSERT INTO ledger(telegram_id,amount,reason,created_at) VALUES(?,?,?,?)",
-                             (telegram_id, -price, f"purchase:{code}", now.isoformat()))
-            await db.commit()
-            return expiry
 
     async def next_subscription_period(self, telegram_id: int, days: int) -> tuple[datetime, datetime]:
         now = datetime.now(timezone.utc)
@@ -316,7 +328,7 @@ class Database:
                       panel_client_id, connection_uri)
             if current:
                 await db.execute("""UPDATE subscriptions SET plan_code=?, starts_at=?, expires_at=?, status=?,
-                    panel_client_id=?, connection_uri=? WHERE id=?""", (*values, current["id"]))
+                    panel_client_id=?, connection_uri=?, expiration_notified_at=NULL WHERE id=?""", (*values, current["id"]))
             else:
                 await db.execute("""INSERT INTO subscriptions
                     (telegram_id,plan_code,starts_at,expires_at,status,panel_client_id,connection_uri)
@@ -329,6 +341,22 @@ class Database:
             await db.execute("PRAGMA foreign_keys = ON")
             cur = await db.execute("SELECT * FROM subscriptions WHERE telegram_id=? ORDER BY id DESC LIMIT 1", (telegram_id,))
             return await cur.fetchone()
+
+    async def pending_expired_subscriptions(self) -> list:
+        async with self.connect() as db:
+            rows = await (await db.execute("""
+                SELECT s.id, s.telegram_id FROM subscriptions s
+                WHERE s.status='active' AND s.expires_at<=? AND s.expiration_notified_at IS NULL
+                  AND s.id=(SELECT MAX(s2.id) FROM subscriptions s2 WHERE s2.telegram_id=s.telegram_id)
+            """, (now_iso(),))).fetchall()
+            return rows
+
+    async def mark_expiration_notified(self, subscription_id: int):
+        async with self.connect() as db:
+            await db.execute(
+                "UPDATE subscriptions SET expiration_notified_at=? WHERE id=? AND expiration_notified_at IS NULL",
+                (now_iso(), subscription_id))
+            await db.commit()
 
     async def revoke_latest_subscription(self, telegram_id: int) -> bool:
         async with self.connect() as db:
