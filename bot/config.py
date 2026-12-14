@@ -14,8 +14,9 @@ class Settings(BaseSettings):
     panel_inbound_id: int = 0
     panel_inbound_ids: str = ""
     support_username: str = "DskOfi"
-    yookassa_shop_id: str = ""
-    yookassa_secret_key: str = ""
+    operator_name: str = ""
+    operator_contact_email: str = ""
+    payment_max_amount: int = 10000
     banner_image_path: str = "assets/banner.png"
 
     @property

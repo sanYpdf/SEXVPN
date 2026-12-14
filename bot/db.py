@@ -1,5 +1,4 @@
 import os
-from uuid import uuid4
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 
@@ -71,16 +70,6 @@ class Database:
                     expires_at TEXT NOT NULL,
                     status TEXT NOT NULL DEFAULT 'pending'
                 );
-                CREATE TABLE IF NOT EXISTS topups (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    telegram_id INTEGER NOT NULL REFERENCES users(telegram_id),
-                    amount INTEGER NOT NULL CHECK(amount > 0),
-                    status TEXT NOT NULL DEFAULT 'pending',
-                    idempotence_key TEXT,
-                    payment_id TEXT,
-                    payment_url TEXT,
-                    created_at TEXT NOT NULL
-                );
             """)
             columns = {row[1] for row in await (await db.execute("PRAGMA table_info(referrals)")).fetchall()}
             user_columns = {row[1] for row in await (await db.execute("PRAGMA table_info(users)")).fetchall()}
@@ -94,10 +83,6 @@ class Database:
             reward_columns = {row[1] for row in await (await db.execute("PRAGMA table_info(referral_rewards)")).fetchall()}
             if "status" not in reward_columns:
                 await db.execute("ALTER TABLE referral_rewards ADD COLUMN status TEXT NOT NULL DEFAULT 'granted'")
-            topup_columns = {row[1] for row in await (await db.execute("PRAGMA table_info(topups)")).fetchall()}
-            for name, declaration in (("idempotence_key", "TEXT"), ("payment_id", "TEXT"), ("payment_url", "TEXT")):
-                if name not in topup_columns:
-                    await db.execute(f"ALTER TABLE topups ADD COLUMN {name} {declaration}")
 
     async def upsert_user(self, user, referrer_id: int | None = None):
         async with self.connect() as db:
@@ -159,60 +144,6 @@ class Database:
                              (telegram_id, amount, reason, now_iso()))
             await db.commit()
             return balance
-
-    async def create_topup(self, telegram_id: int, amount: int) -> tuple[int, str]:
-        idempotence_key = str(uuid4())
-        async with self.connect() as db:
-            cur = await db.execute("INSERT INTO topups(telegram_id,amount,idempotence_key,created_at) VALUES(?,?,?,?)",
-                                   (telegram_id, amount, idempotence_key, now_iso()))
-            await db.commit()
-            return cur.lastrowid, idempotence_key
-
-    async def save_topup_payment(self, order_id: int, payment_id: str, payment_url: str):
-        async with self.connect() as db:
-            await db.execute("UPDATE topups SET payment_id=?,payment_url=? WHERE id=? AND status='pending'",
-                             (payment_id, payment_url, order_id))
-            await db.commit()
-
-    async def get_topup(self, order_id: int, telegram_id: int):
-        async with self.connect() as db:
-            cur = await db.execute("SELECT * FROM topups WHERE id=? AND telegram_id=?", (order_id, telegram_id))
-            return await cur.fetchone()
-
-    async def close_topup(self, order_id: int, status: str):
-        if status not in {"canceled"}:
-            raise ValueError("Invalid topup status")
-        async with self.connect() as db:
-            await db.execute("UPDATE topups SET status=? WHERE id=? AND status='pending'", (status, order_id))
-            await db.commit()
-
-    async def credit_topup(self, order_id: int, telegram_id: int, payment_id: str,
-                           amount: int, currency: str) -> tuple[bool, int]:
-        async with self.connect() as db:
-            await db.execute("PRAGMA foreign_keys = ON")
-            await db.execute("BEGIN IMMEDIATE")
-            row = await (await db.execute("SELECT * FROM topups WHERE id=? AND telegram_id=?",
-                                          (order_id, telegram_id))).fetchone()
-            if not row or row["payment_id"] != payment_id or row["amount"] != amount or currency != "RUB":
-                await db.rollback()
-                raise ValueError("Данные платежа не совпали с заявкой")
-            user = await (await db.execute("SELECT balance FROM users WHERE telegram_id=?", (telegram_id,))).fetchone()
-            if not user:
-                await db.rollback()
-                raise ValueError("Пользователь не найден")
-            if row["status"] == "succeeded":
-                await db.rollback()
-                return False, user["balance"]
-            if row["status"] != "pending":
-                await db.rollback()
-                raise ValueError("Заявка на пополнение уже закрыта")
-            balance = user["balance"] + amount
-            await db.execute("UPDATE users SET balance=? WHERE telegram_id=?", (balance, telegram_id))
-            await db.execute("INSERT INTO ledger(telegram_id,amount,reason,created_at) VALUES(?,?,?,?)",
-                             (telegram_id, amount, f"yookassa:{payment_id}", now_iso()))
-            await db.execute("UPDATE topups SET status='succeeded' WHERE id=?", (order_id,))
-            await db.commit()
-            return True, balance
 
     async def add_trial_subscription(self, telegram_id: int, code: str, days: int,
                                      panel_client_id: str, connection_uri: str,

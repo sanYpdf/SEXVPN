@@ -13,14 +13,15 @@ from aiogram.types import BotCommand, BotCommandScopeChat, CallbackQuery, Inline
 
 from .config import settings
 from .db import Database
-from .keyboards import back_menu, home_actions, subscription_menu, support_menu, plans_menu, topup_menu, profile_menu, connection_menu, topup_payment_menu
+from .keyboards import back_menu, home_actions, subscription_menu, support_menu, plans_menu, profile_menu, connection_menu, documents_menu
 from .panel import PanelError, PanelNotConfigured, PanelRecordNotFound, provider
-from .payments import YooKassaError, yookassa
 from .plans import PLANS, get_plan
 
 logging.basicConfig(level=logging.INFO)
 db = Database(settings.database_path)
 dp = Dispatcher()
+
+
 try:
     MOSCOW = ZoneInfo("Europe/Moscow")
 except ZoneInfoNotFoundError:  # Windows Python may not include IANA timezone data.
@@ -74,6 +75,7 @@ def home_text(first_name: str = "") -> str:
     return (
         f"{greeting}<b>⚡️ SEXVPN</b>\n"
         "Быстрый доступ к VPN — в одном месте.\n\n"
+        "PlaVER\n\n"
         "🎁 <b>Новым пользователям — 3 дня в подарок</b>\n"
         "💌 Приглашай друзей и получай бонус на баланс за каждого.\n\n"
         "Выбери нужный раздел кнопками ниже."
@@ -463,79 +465,59 @@ async def referral(callback: CallbackQuery):
 @dp.callback_query(F.data == "topup")
 async def topup(callback: CallbackQuery):
     await edit_callback_screen(callback,
-        "💳 Пополнение баланса через ЮKassa\n\nВыбери сумму пополнения:",
-        reply_markup=topup_menu())
+        "💳 Пополнение временно недоступно. Платёжный провайдер не подключён.",
+        reply_markup=back_menu())
     await callback.answer()
 
 
-@dp.callback_query(F.data.startswith("topup:"))
-async def create_topup(callback: CallbackQuery):
-    try:
-        amount = int(callback.data.split(":", 1)[1])
-    except (ValueError, IndexError):
-        return await callback.answer("Сумма пополнения некорректна", show_alert=True)
-    if amount not in {100, 300, 500, 1000}:
-        return await callback.answer("Сумма пополнения недоступна", show_alert=True)
-    if not yookassa.configured:
-        return await callback.answer("ЮKassa ещё не настроена: добавь Shop ID и секретный ключ в .env.", show_alert=True)
-    order_id, idempotence_key = await db.create_topup(callback.from_user.id, amount)
-    try:
-        bot_user = await callback.bot.get_me()
-        payment = await yookassa.create_payment(
-            amount=amount, order_id=order_id, telegram_id=callback.from_user.id,
-            return_url=f"https://t.me/{bot_user.username}", idempotence_key=idempotence_key)
-        await db.save_topup_payment(order_id, payment["id"], payment["url"])
-    except YooKassaError:
-        logging.exception("YooKassa payment creation failed for topup %s", order_id)
-        await callback.answer("Не удалось создать платёж. Попробуй позже.", show_alert=True)
-        return
+@dp.callback_query(F.data == "documents")
+async def documents(callback: CallbackQuery):
     await edit_callback_screen(callback,
-        f"💳 Пополнение на {amount} {settings.currency}\n\n"
-        "После оплаты нажми «Проверить оплату». Баланс зачислится только после подтверждения ЮKassa.",
-        reply_markup=topup_payment_menu(payment["url"], order_id))
+        "📄 Документы и информация\n\nПолитика конфиденциальности описывает обработку данных. "
+        "Пользовательское соглашение содержит условия доступа, оплаты и поддержки. "
+        "Цены доступны в разделе «Тарифы».", reply_markup=documents_menu())
     await callback.answer()
 
 
-@dp.callback_query(F.data.startswith("topup_check:"))
-async def check_topup(callback: CallbackQuery):
-    try:
-        order_id = int(callback.data.split(":", 1)[1])
-    except (ValueError, IndexError):
-        return await callback.answer("Заявка на оплату не найдена.", show_alert=True)
-    topup = await db.get_topup(order_id, callback.from_user.id)
-    if not topup or not topup["payment_id"]:
-        return await callback.answer("Платёж не найден.", show_alert=True)
-    if topup["status"] == "succeeded":
-        return await callback.answer("Этот платёж уже зачислен.", show_alert=True)
-    if not yookassa.configured:
-        return await callback.answer("ЮKassa не настроена.", show_alert=True)
-    try:
-        payment = await yookassa.get_payment(topup["payment_id"])
-        metadata = payment.get("metadata") or {}
-        if (str(payment.get("id")) != topup["payment_id"]
-                or str(metadata.get("topup_id")) != str(order_id)
-                or str(metadata.get("telegram_id")) != str(callback.from_user.id)):
-            raise YooKassaError("Данные платежа не совпали с заявкой.")
-        if payment.get("status") == "succeeded":
-            paid_amount = yookassa.paid_amount(payment)
-            if paid_amount != topup["amount"]:
-                raise YooKassaError("Сумма платежа не совпала с заявкой.")
-            credited, balance_now = await db.credit_topup(
-                order_id, callback.from_user.id, topup["payment_id"], paid_amount, "RUB")
-            if credited:
-                await edit_callback_screen(callback,
-                    f"✅ Оплата подтверждена. На баланс зачислено {paid_amount} RUB.\n"
-                    f"Баланс: {balance_now} RUB.", reply_markup=profile_menu())
-                return await callback.answer("Баланс пополнен")
-            return await callback.answer("Платёж уже был зачислен.", show_alert=True)
-        if payment.get("status") == "canceled":
-            await db.close_topup(order_id, "canceled")
-            await edit_callback_screen(callback, "❌ Платёж отменён.", reply_markup=topup_menu())
-            return await callback.answer("Платёж отменён")
-        await callback.answer("Платёж ещё обрабатывается. Проверь чуть позже.", show_alert=True)
-    except (YooKassaError, ValueError):
-        logging.exception("YooKassa payment verification failed for topup %s", order_id)
-        await callback.answer("Не удалось подтвердить оплату. Попробуй позже.", show_alert=True)
+@dp.callback_query(F.data == "privacy")
+async def privacy(callback: CallbackQuery):
+    operator = html.escape(settings.operator_name or "Оператор SEXVPN — укажите полное имя или наименование до запуска")
+    contact = html.escape(settings.operator_contact_email or ("@" + settings.support_username.lstrip("@")))
+    await edit_callback_screen(callback,
+        "🔐 Политика конфиденциальности\n\n"
+        f"Оператор: {operator}. Контакт по вопросам данных: {contact}.\n\n"
+        "Бот обрабатывает Telegram ID, имя и username из Telegram, а также сведения о тарифе, "
+        "сроке доступа и балансе. После подключения платежей для оформления транзакции может "
+        "запрашиваться электронная почта. Данные нужны для работы аккаунта, предоставления доступа "
+        "и поддержки.\n\n"
+        "Платёжные данные обрабатывает выбранный платёжный провайдер по своим правилам; бот не "
+        "запрашивает и не хранит данные банковской карты. Данные хранятся в базе проекта и доступны "
+        "только лицам, которым они нужны для работы сервиса. Срок хранения определяется целями "
+        "обслуживания и применимыми требованиями учёта.\n\n"
+        "По вопросам доступа, исправления или удаления данных обратитесь в поддержку. До запуска "
+        "оператор должен заполнить свои реквизиты и проверить сроки хранения.",
+        reply_markup=documents_menu())
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "terms")
+async def terms(callback: CallbackQuery):
+    operator = html.escape(settings.operator_name or "Оператор SEXVPN — укажите полное имя или наименование до запуска")
+    periods = "\n".join(f"• {plan.title} — {plan.price} ₽" for plan in PLANS)
+    await edit_callback_screen(callback,
+        "📜 Пользовательское соглашение\n\n"
+        f"Исполнитель: {operator}. Используя бота, пользователь принимает эти условия.\n\n"
+        "Сервис предоставляет персональный VPN-доступ на оплаченный срок. Пользователь обязуется "
+        "соблюдать применимое законодательство и не передавать персональную ссылку третьим лицам.\n\n"
+        f"Тарифы:\n{periods}\n\n"
+        f"Оплата временно отключена до подключения платёжного провайдера. Предельная сумма будущей "
+        f"транзакции — {settings.payment_max_amount:,} ₽. Выбор тарифа и цена показываются до покупки. "
+        "После подключения провайдера доступ будет активироваться после подтверждения оплаты и успешной "
+        "выдачи. По вопросам качества услуги обращайтесь в поддержку.\n\n"
+        "Поддержка: @" + html.escape(settings.support_username.lstrip("@")) + ".\n\n"
+        "До публикации исполнитель должен указать полное наименование и проверить условия оплаты, возврата и применимое право.",
+        reply_markup=documents_menu())
+    await callback.answer()
 
 
 @dp.callback_query(F.data == "subscription")
