@@ -13,7 +13,7 @@ from aiogram.types import BotCommand, BotCommandScopeChat, CallbackQuery, Inline
 
 from .config import settings
 from .db import Database
-from .keyboards import back_menu, guide_menu, home_actions, support_menu, plans_menu, connection_menu, plan_payment_menu, payment_unavailable_menu
+from .keyboards import back_menu, guide_menu, home_actions, support_menu, plans_menu, connection_menu, my_vpn_menu, plan_payment_menu, payment_unavailable_menu
 from .panel import PanelError, PanelNotConfigured, PanelRecordNotFound, provider
 from .platega import PlategaError, platega
 from .plans import MAX_TRANSACTION_AMOUNT, PLANS, get_plan
@@ -287,7 +287,7 @@ async def menu_connect(message: Message):
         logging.exception("Could not sync enabled inbounds for %s", message.from_user.id)
     sub = await db.latest_subscription(message.from_user.id)
     await send_screen(message, my_vpn_text(message.from_user, sub),
-                      parse_mode="HTML", reply_markup=connection_menu())
+                      parse_mode="HTML", reply_markup=my_vpn_menu())
 
 
 @dp.message(F.text.in_({"🔥 Купить VPN", "📦 Тарифы"}))
@@ -591,9 +591,13 @@ async def payment_unavailable(callback: CallbackQuery):
 
 @dp.callback_query(F.data == "connect")
 async def connect(callback: CallbackQuery):
+    try:
+        await repair_active_subscription(callback.from_user.id)
+    except (PanelNotConfigured, PanelError, httpx.HTTPError, ValueError):
+        logging.exception("Could not sync enabled inbounds for %s", callback.from_user.id)
     sub = await db.latest_subscription(callback.from_user.id)
     await edit_callback_screen(callback, my_vpn_text(callback.from_user, sub),
-                               parse_mode="HTML", reply_markup=connection_menu())
+                               parse_mode="HTML", reply_markup=my_vpn_menu())
     await callback.answer()
 
 

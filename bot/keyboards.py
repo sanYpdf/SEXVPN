@@ -63,3 +63,11 @@ def connection_menu():
         [InlineKeyboardButton(text="📲 Инструкция по установке", callback_data="guide")],
         [InlineKeyboardButton(text="⌂ Меню", callback_data="home")],
     ])
+
+
+def my_vpn_menu():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔄 Продлить VPN", callback_data="plans")],
+        [InlineKeyboardButton(text="📲 Инструкция по установке", callback_data="guide")],
+        [InlineKeyboardButton(text="⌂ Меню", callback_data="home")],
+    ])
