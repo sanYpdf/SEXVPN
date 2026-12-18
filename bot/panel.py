@@ -6,6 +6,8 @@ import httpx
 
 from .config import settings
 
+HWID_DEVICE_LIMIT = 3
+
 
 class PanelError(RuntimeError):
     pass
@@ -74,6 +76,7 @@ class ThreeXUIProvider:
                 "expiryTime": expiry_ms,
                 "totalGB": 0,
                 "limitIp": 0,
+                "limitHwid": HWID_DEVICE_LIMIT,
                 "subId": sub_id,
                 "comment": f"telegram:{telegram_id}",
             },
@@ -141,7 +144,8 @@ class ThreeXUIProvider:
         client_identifier = await self.attach_enabled_inbounds(client_identifier, subscription_url)
         expiry_ms = int(expires_at.astimezone(timezone.utc).timestamp() * 1000)
         return await self.update_client(client_identifier, subscription_url,
-                                        {"enable": True, "expiryTime": expiry_ms})
+                                        {"enable": True, "expiryTime": expiry_ms,
+                                         "limitHwid": HWID_DEVICE_LIMIT})
 
     async def attach_enabled_inbounds(self, client_identifier: str, subscription_url: str) -> str:
         """Keep an existing subscription attached to every currently enabled inbound."""
