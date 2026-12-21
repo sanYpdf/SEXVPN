@@ -57,13 +57,35 @@ class ThreeXUIProvider:
         async with self._client() as client:
             response = await client.get(self._url("/panel/api/inbounds/options"))
             result = self._unwrap(response)
-        return result if isinstance(result, list) else []
+        # 3x-ui builds have returned both a bare list and a wrapper object here.
+        if isinstance(result, dict):
+            result = result.get("inbounds") or result.get("items") or result.get("list") or []
+        return [item for item in result if isinstance(item, dict)] if isinstance(result, list) else []
+
+    @staticmethod
+    def _enabled_inbound(item: dict) -> bool:
+        value = item.get("enable", item.get("enabled", False))
+        return value is True or (isinstance(value, str) and value.lower() == "true") or value == 1
+
+    async def current_subscription_url(self, subscription_url: str) -> str:
+        """Rebuild the public URL for a stored subId using current panel settings."""
+        self._configured()
+        path = urlsplit(subscription_url).path.rstrip("/")
+        sub_id = path.rsplit("/", 1)[-1] if path else ""
+        if not sub_id:
+            return subscription_url
+        async with self._client() as client:
+            defaults = self._unwrap(await client.post(self._url("/panel/api/setting/defaultSettings")))
+        sub_uri = defaults.get("subURI", "") if isinstance(defaults, dict) else ""
+        if not isinstance(sub_uri, str) or not sub_uri:
+            return subscription_url
+        return sub_uri.rstrip("/") + "/" + quote(sub_id, safe="")
 
     async def provision(self, telegram_id: int, expires_at: datetime):
         self._configured()
         inbounds = await self.list_inbounds()
         by_id = {int(item.get("id", 0)): item for item in inbounds}
-        usable_ids = [inbound_id for inbound_id, item in by_id.items() if item.get("enable") is True]
+        usable_ids = [inbound_id for inbound_id, item in by_id.items() if self._enabled_inbound(item)]
         if not usable_ids:
             raise PanelError("В 3x-ui нет включённых inbound для создания VPN-подписки.")
         email = f"tg-{telegram_id}-{uuid4().hex[:10]}"
@@ -151,7 +173,7 @@ class ThreeXUIProvider:
         """Keep an existing subscription attached to every currently enabled inbound."""
         self._configured()
         enabled_ids = [int(item["id"]) for item in await self.list_inbounds()
-                       if item.get("enable") is True and item.get("id") is not None]
+                       if self._enabled_inbound(item) and item.get("id") is not None]
         if not enabled_ids:
             raise PanelError("В 3x-ui нет включённых inbound для VPN-подписки.")
 

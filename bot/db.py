@@ -366,6 +366,12 @@ class Database:
             cur = await db.execute("SELECT * FROM subscriptions WHERE telegram_id=? ORDER BY id DESC LIMIT 1", (telegram_id,))
             return await cur.fetchone()
 
+    async def update_subscription_url(self, subscription_id: int, connection_uri: str):
+        async with self.connect() as db:
+            await db.execute("UPDATE subscriptions SET connection_uri=? WHERE id=?",
+                             (connection_uri, subscription_id))
+            await db.commit()
+
     async def subscriptions_for(self, telegram_id: int) -> list:
         async with self.connect() as db:
             rows = await (await db.execute(

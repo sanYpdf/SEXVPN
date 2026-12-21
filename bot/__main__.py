@@ -99,6 +99,21 @@ def my_vpn_text(user, sub) -> str:
     return text
 
 
+async def refresh_profile_subscription_link(sub):
+    if not sub or not sub["connection_uri"]:
+        return sub
+    try:
+        fresh_url = await provider.current_subscription_url(sub["connection_uri"])
+    except (PanelNotConfigured, PanelError, httpx.HTTPError):
+        logging.exception("Could not refresh subscription URL for Telegram user %s", sub["telegram_id"])
+        return sub
+    if fresh_url != sub["connection_uri"]:
+        await db.update_subscription_url(sub["id"], fresh_url)
+        sub = dict(sub)
+        sub["connection_uri"] = fresh_url
+    return sub
+
+
 def happ_guide_text() -> str:
     return (
         "📲 <b>Установка Happ и подключение</b>\n\n"
@@ -457,7 +472,7 @@ async def inbounds(message: Message):
     if not rows:
         return await message.answer("3x-ui не вернула inbound-подключения.")
     lines = ["Подключения в 3x-ui (ID — протокол — название):"]
-    lines.extend(f"{item.get('id')} — {item.get('protocol', '?')} — {item.get('remark') or item.get('tag') or '(без названия)'}"
+    lines.extend(f"{item.get('id', item.get('inboundId', '?'))} — {item.get('protocol') or item.get('type') or '?'} — {item.get('remark') or item.get('tag') or item.get('name') or '(без названия)'}"
                  for item in rows)
     await message.answer("\n".join(lines))
 
@@ -653,6 +668,7 @@ async def connect(callback: CallbackQuery):
     except (PanelNotConfigured, PanelError, httpx.HTTPError, ValueError):
         logging.exception("Could not sync enabled inbounds for %s", callback.from_user.id)
     sub = await db.latest_subscription(callback.from_user.id)
+    sub = await refresh_profile_subscription_link(sub)
     await edit_callback_screen(callback, my_vpn_text(callback.from_user, sub),
                                parse_mode="HTML", reply_markup=my_vpn_menu())
     await callback.answer()
