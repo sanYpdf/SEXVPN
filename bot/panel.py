@@ -33,7 +33,7 @@ class ThreeXUIProvider:
     def _client(self):
         return httpx.AsyncClient(
             headers={"Authorization": f"Bearer {settings.panel_api_token}"},
-            timeout=20.0,
+            timeout=httpx.Timeout(connect=3.0, read=6.0, write=6.0, pool=3.0),
         )
 
     @staticmethod
@@ -80,6 +80,23 @@ class ThreeXUIProvider:
         if not isinstance(sub_uri, str) or not sub_uri:
             return subscription_url
         return sub_uri.rstrip("/") + "/" + quote(sub_id, safe="")
+
+    async def get_subscription_links(self, subscription_url: str) -> list[str]:
+        """Return the panel's current connection URLs for a subscription."""
+        self._configured()
+        path = urlsplit(subscription_url).path.rstrip("/")
+        sub_id = path.rsplit("/", 1)[-1] if path else ""
+        if not sub_id:
+            return []
+        async with self._client() as client:
+            result = self._unwrap(await client.get(
+                self._url(f"/panel/api/clients/subLinks/{quote(sub_id, safe='')}")))
+        if isinstance(result, dict):
+            result = result.get("links") or result.get("items") or []
+        if not isinstance(result, list):
+            return []
+        return [item if isinstance(item, str) else str(item.get("uri") or item.get("url") or "")
+                for item in result if isinstance(item, (str, dict))]
 
     async def provision(self, telegram_id: int, expires_at: datetime):
         self._configured()
