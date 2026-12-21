@@ -560,6 +560,63 @@ async def gift_three_days_to_all(message: Message):
             report += f" и ещё {len(failed) - 20}."
     await message.answer(report)
 
+@dp.message(Command("broadcast"))
+async def broadcast(message: Message):
+    if message.from_user.id not in settings.admins:
+        return await message.answer("Команда доступна только администратору.")
+
+    # Текст рассылки: всё, что идёт после "/broadcast "
+    text = (message.text or "").split(maxsplit=1)
+    if len(text) < 2 or not text[1].strip():
+        return await message.answer(
+            "Формат: /broadcast <текст сообщения>\n"
+            "Пример: /broadcast Всем привет! Сегодня скидка 20%."
+        )
+    broadcast_text = text[1].strip()
+
+    user_ids = await db.all_user_ids()
+    if not user_ids:
+        return await message.answer("В боте пока нет зарегистрированных пользователей.")
+
+    sent = 0
+    failed = []
+    blocked = 0
+
+    for telegram_id in user_ids:
+        try:
+            await message.bot.send_message(
+                telegram_id,
+                broadcast_text,
+                parse_mode="HTML",
+                reply_markup=home_actions(),
+            )
+            sent += 1
+        except TelegramAPIError as exc:
+            # 403 — пользователь заблокировал бота / удалил чат
+            if "Forbidden" in str(exc) or "blocked" in str(exc).lower():
+                blocked += 1
+            else:
+                failed.append(telegram_id)
+                logging.warning("Broadcast failed for %s: %s", telegram_id, exc)
+        except Exception:
+            failed.append(telegram_id)
+            logging.exception("Broadcast failed for %s", telegram_id)
+        # Небольшая пауза, чтобы не упереться в лимиты Telegram (~30 msg/sec)
+        await asyncio.sleep(0.05)
+
+    report = (
+        f"📢 Рассылка завершена.\n"
+        f"Всего пользователей: {len(user_ids)}\n"
+        f"Доставлено: {sent}\n"
+        f"Заблокировали бота: {blocked}\n"
+        f"Ошибок: {len(failed)}"
+    )
+    if failed:
+        report += "\nНе доставлено ID: " + ", ".join(map(str, failed[:20]))
+        if len(failed) > 20:
+            report += f" и ещё {len(failed) - 20}."
+    await message.answer(report)
+
 
 @dp.callback_query(F.data == "home")
 async def home(callback: CallbackQuery):
@@ -796,6 +853,7 @@ async def register_commands(bot: Bot) -> None:
         BotCommand(command="users", description="Список зарегистрированных пользователей"),
         BotCommand(command="stats", description="Статистика бота"),
         BotCommand(command="myid", description="Показать Telegram ID"),
+        BotCommand(command="broadcast", description="Рассылка сообщения всем пользователям"),
     ]
     delay = 2
     while True:
