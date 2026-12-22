@@ -556,7 +556,6 @@ async def gift_three_days_to_all(message: Message):
                 await message.bot.send_message(
                     telegram_id,
                     "🎁 Небольшой подарок для тебя! Мы дарим 3 дня VPN-подписки. "
-                    "Пусть они принесут больше спокойствия, приятных разговоров и хороших впечатлений. "
                     "Желаем тебе отличного дня!\n\n"
                     f"Подписка активна до {format_expiry(expires_at.isoformat())}. "
                     "Ссылка доступна в разделе «Мой VPN».",
