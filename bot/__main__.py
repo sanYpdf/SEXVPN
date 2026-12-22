@@ -657,7 +657,13 @@ async def home(callback: CallbackQuery):
 
 @dp.callback_query(F.data == "payment_unavailable")
 async def payment_unavailable(callback: CallbackQuery):
-    await callback.answer("Платёжная ссылка пока недоступна.")
+    await edit_callback_screen(
+        callback,
+        "Извините, оплата подписки картой или через СБП временно приостановлена.\n\n"
+        "Чтобы продлить VPN, напишите нашему менеджеру — он поможет оформить продление.\n\n"
+        "Спасибо за понимание!",
+        reply_markup=support_menu())
+    await callback.answer()
 
 
 @dp.callback_query(F.data == "connect")
