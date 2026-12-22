@@ -66,3 +66,16 @@ API adapter currently targets 3x-ui v3.x. Before public launch, choose client de
 ## Docker
 
 Скопируйте `.env.example` в `.env`, заполните значения и выполните `docker compose up --build -d`. Данные базы сохраняются в `./data`.
+
+### Деплой через GitHub Actions на VPS
+
+`.env` специально исключён из Git. На VPS файл нужно создать один раз в папке проекта и заполнить production-значениями:
+
+```bash
+cp .env.example .env
+nano .env
+```
+
+Для работы команд администратора и выдачи VPN обязательны `BOT_TOKEN`, `ADMIN_IDS`, `PANEL_ENABLED=true`, `PANEL_BASE_URL` и `PANEL_API_TOKEN`. В `PANEL_BASE_URL` укажи полный адрес панели вместе с custom base path, если он настроен, например `https://example.com:2053/secret-path`.
+
+Workflow при каждом push проверяет наличие `.env` и обязательных значений, затем пересоздаёт контейнер с этим файлом. Если `.env` отсутствует или настройки неполные, деплой завершается с понятной ошибкой вместо запуска бота с неверной конфигурацией.

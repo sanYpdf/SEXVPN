@@ -26,6 +26,10 @@ jobs:
           script: |
             set -eu
             cd "${{ secrets.SERVER_PROJECT_PATH }}"
+            test -f .env || { echo "ERROR: production .env is missing in ${PWD}" >&2; exit 1; }
             git pull --ff-only origin main
-            docker compose up -d --build
-            docker compose ps
+            test -f .env || { echo "ERROR: git pull removed production .env" >&2; exit 1; }
+            docker compose --env-file .env build bot
+            docker compose --env-file .env run --rm --no-deps bot python -c "from bot.config import settings; missing=[name for name,value in {'BOT_TOKEN':settings.bot_token,'ADMIN_IDS':settings.admin_ids,'PANEL_BASE_URL':settings.panel_base_url,'PANEL_API_TOKEN':settings.panel_api_token}.items() if not value]; raise SystemExit('ERROR: missing production settings: '+', '.join(missing)) if missing else print('Production settings loaded: admins='+str(len(settings.admins))+', panel_enabled='+str(settings.panel_enabled))"
+            docker compose --env-file .env up -d --force-recreate
+            docker compose --env-file .env ps
